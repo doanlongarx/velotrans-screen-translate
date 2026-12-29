@@ -9,6 +9,7 @@ gen/
 out/
 release/
 .gradle/
+.kotlin/
 build/
 app/build/
 captures/
