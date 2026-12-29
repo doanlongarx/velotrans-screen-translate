@@ -12,6 +12,7 @@ import com.velotrans.screentranslate.engine.SecurityGuard
 import com.velotrans.screentranslate.engine.SettingsScreenDetector
 import com.velotrans.screentranslate.engine.TechnicalTermPreserver
 import com.velotrans.screentranslate.engine.TranslationEngine
+import com.velotrans.screentranslate.overlay.MarqueeAnimator
 import com.velotrans.screentranslate.updater.AppUpdateManager
 import com.velotrans.screentranslate.updater.VersionComparator
 import org.junit.Assert.assertEquals
@@ -373,5 +374,22 @@ class VeloTransCoreEngineTest {
         assertEquals("https://example.com/release.apk", release?.apkDownloadUrl)
         assertEquals("VeloTrans-v1.2.0.apk", release?.apkFileName)
         assertEquals(118500000L, release?.apkSizeBytes)
+    }
+
+    @Test
+    fun marqueeAnimator_pausesAtStartScrollsSmoothlyAndLoopsSeamlessly() {
+        val cyclePx = 400f
+        val speed = 100f // 100 px/sec => 4000ms scroll + 1000ms pause = 5000ms period
+        val pause = 1000L
+
+        // During initial pause: stays strictly at 0
+        assertEquals(0f, MarqueeAnimator.computeOffset(0L, cyclePx, speed, pause), 0.01f)
+        assertEquals(0f, MarqueeAnimator.computeOffset(900L, cyclePx, speed, pause), 0.01f)
+
+        // Halfway through scroll (1000ms pause + 2000ms scroll): offset = 200px
+        assertEquals(200f, MarqueeAnimator.computeOffset(3000L, cyclePx, speed, pause), 0.5f)
+
+        // Next cycle start (5000ms..5800ms): cleanly back at 0 pause
+        assertEquals(0f, MarqueeAnimator.computeOffset(5500L, cyclePx, speed, pause), 0.01f)
     }
 }

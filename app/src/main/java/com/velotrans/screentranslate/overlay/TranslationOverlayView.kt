@@ -7,12 +7,13 @@ import android.graphics.Paint
 import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.Typeface
+import android.os.SystemClock
 import android.text.Layout
 import android.text.StaticLayout
 import android.text.TextPaint
-import android.text.TextUtils
 import android.util.TypedValue
 import android.view.View
+import kotlin.math.ceil
 import kotlin.math.max
 import kotlin.math.min
 
@@ -35,30 +36,74 @@ data class ReversePreviewBanner(
     val reverseTranslatedText: String
 )
 
+internal enum class MarqueeMode {
+    NONE,
+    HORIZONTAL,
+    VERTICAL
+}
+
+/**
+ * Pure, testable marquee scroll offset calculator:
+ * - Pauses briefly at the start so the user reads the beginning naturally.
+ * - Glides continuously at a comfortable reading speed and loops seamlessly using a twin copy.
+ */
+internal object MarqueeAnimator {
+    const val HORIZONTAL_PAUSE_MS = 1100L
+    const val VERTICAL_PAUSE_MS = 1350L
+
+    fun computeOffset(
+        elapsedMs: Long,
+        cycleDistancePx: Float,
+        speedPxPerSec: Float,
+        pauseMs: Long
+    ): Float {
+        if (cycleDistancePx <= 0f || speedPxPerSec <= 0f || elapsedMs <= 0L) return 0f
+        val scrollDurationMs = ((cycleDistancePx / speedPxPerSec) * 1000f).toLong().coerceAtLeast(1L)
+        val totalPeriodMs = pauseMs + scrollDurationMs
+        val posInPeriod = elapsedMs % totalPeriodMs
+        if (posInPeriod <= pauseMs) return 0f
+        val movingMs = posInPeriod - pauseMs
+        return ((movingMs / 1000f) * speedPxPerSec).coerceIn(0f, cycleDistancePx)
+    }
+}
+
 private data class PreparedDrawItem(
+    val marqueeKey: String,
     val bgRect: RectF,
+    val clipRect: RectF,
     val cornerRadius: Float,
     val bgColor: Int,
-    val layout: StaticLayout,
+    val marqueeMode: MarqueeMode,
+    val layout: StaticLayout?,
     val drawX: Float,
-    val drawY: Float
+    val drawY: Float,
+    // Horizontal marquee fields
+    val singleLineText: String = "",
+    val singleLinePaint: TextPaint? = null,
+    val baselineY: Float = 0f,
+    val marqueeCyclePx: Float = 0f,
+    val marqueeSpeedPxPerSec: Float = 0f
 )
 
 /**
  * 100% pass-through hardware-accelerated Canvas Overlay.
  * - Matches the exact background color behind every translated text block.
  * - Synchronizes translated font size tightly to the original bounding box & line count.
- * - Accepts zero touch events so the user interacts with underlying apps with zero obstruction.
+ * - Never truncates overflowing text with "...": smoothly scrolls (horizontal or vertical marquee)
+ *   inside the clipped bounds at 60 FPS, while consuming 0% CPU when all text fits statically.
  */
 class TranslationOverlayView(context: Context) : View(context) {
 
     private val density = context.resources.displayMetrics.density
     private val minFontPx = TypedValue.applyDimension(
-        TypedValue.COMPLEX_UNIT_SP, 9.0f, context.resources.displayMetrics
+        TypedValue.COMPLEX_UNIT_SP, 9.5f, context.resources.displayMetrics
     )
     private val maxFontPx = TypedValue.applyDimension(
         TypedValue.COMPLEX_UNIT_SP, 26f, context.resources.displayMetrics
     )
+
+    private val horizontalMarqueeSpeedPxPerSec = 36f * density
+    private val verticalMarqueeSpeedPxPerSec = 20f * density
 
     private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
@@ -87,8 +132,12 @@ class TranslationOverlayView(context: Context) : View(context) {
     }
 
     private var preparedItems: List<PreparedDrawItem> = emptyList()
+    private var hasActiveMarquee: Boolean = false
     private var reversePreview: ReversePreviewBanner? = null
     private var fontScaleMultiplier: Float = 1.0f
+
+    // Preserves smooth continuous marquee phase across rapid FAST_REPAINT coordinate refreshes
+    private val marqueeStartTimes = HashMap<String, Long>(32)
 
     // Cached screen coordinates of this overlay view (handles status bar / cutout offset cleanly)
     private val viewLocationOnScreen = IntArray(2)
@@ -117,16 +166,34 @@ class TranslationOverlayView(context: Context) : View(context) {
         val offsetX = viewLocationOnScreen[0]
         val offsetY = viewLocationOnScreen[1]
 
-        preparedItems = items.mapNotNull { item ->
+        val nextPrepared = items.mapNotNull { item ->
             prepareItem(item, offsetX, offsetY)
         }
+
+        val nowMs = SystemClock.uptimeMillis()
+        val activeMarqueeKeys = HashSet<String>(nextPrepared.size)
+        var anyMarquee = false
+        for (p in nextPrepared) {
+            if (p.marqueeMode != MarqueeMode.NONE) {
+                anyMarquee = true
+                activeMarqueeKeys.add(p.marqueeKey)
+                marqueeStartTimes.putIfAbsent(p.marqueeKey, nowMs)
+            }
+        }
+        // Prune timers for texts that scrolled off screen
+        marqueeStartTimes.keys.retainAll(activeMarqueeKeys)
+
+        preparedItems = nextPrepared
+        hasActiveMarquee = anyMarquee
         invalidate()
     }
 
     fun clearAll() {
         if (preparedItems.isEmpty() && reversePreview == null) return
         preparedItems = emptyList()
+        hasActiveMarquee = false
         reversePreview = null
+        marqueeStartTimes.clear()
         invalidate()
     }
 
@@ -150,6 +217,12 @@ class TranslationOverlayView(context: Context) : View(context) {
             localLeft + boxWidth + padX,
             localTop + boxHeight + padY
         )
+        val clipRect = RectF(
+            localLeft,
+            localTop - padY,
+            localLeft + boxWidth,
+            localTop + boxHeight + padY
+        )
 
         val paint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
             color = item.textColor
@@ -162,94 +235,242 @@ class TranslationOverlayView(context: Context) : View(context) {
         val targetSizePx = (item.estimatedTextSizePx * fontScaleMultiplier)
             .coerceIn(minFontPx, maxFontPx)
 
-        val fittedLayout = buildFittedLayout(
-            text = item.translatedText,
-            paint = paint,
-            maxWidthPx = availWidth,
-            maxHeightPx = availHeight,
-            preferredSizePx = targetSizePx,
-            alignment = item.alignment,
-            preferSingleLine = item.isSingleLineHint
-        )
+        // Maintain comfortable readable size before engaging marquee instead of squashing text tiny
+        val comfortableMinPx = max(minFontPx, targetSizePx * 0.80f)
+        val cornerRadius = min(3f * density, boxHeight * 0.14f)
 
-        val verticalOffset = if (item.isSingleLineHint) {
-            ((boxHeight - fittedLayout.height) / 2f).coerceAtLeast(0f)
+        // 1. Try fitting cleanly at exact targetSizePx (zero shrinking, zero marquee)
+        paint.textSize = targetSizePx
+        if (item.isSingleLineHint) {
+            val measured = paint.measureText(item.translatedText)
+            val singleLayout = createStaticLayout(item.translatedText, paint, availWidth, item.alignment, maxLines = 1)
+            if (measured <= availWidth * 1.02f && singleLayout.height <= availHeight) {
+                val verticalOffset = ((boxHeight - singleLayout.height) / 2f).coerceAtLeast(0f)
+                return PreparedDrawItem(
+                    marqueeKey = item.translatedText,
+                    bgRect = bgRect,
+                    clipRect = clipRect,
+                    cornerRadius = cornerRadius,
+                    bgColor = item.backgroundColor,
+                    marqueeMode = MarqueeMode.NONE,
+                    layout = singleLayout,
+                    drawX = localLeft,
+                    drawY = localTop + verticalOffset
+                )
+            }
+
+            // Try gentle shrink down to comfortableMinPx (1 line, or 2 lines if box is tall enough)
+            val allowTwoLines = availHeight >= comfortableMinPx * 2.25f
+            val candidateMaxLines = if (allowTwoLines) 2 else 1
+            val fitted = tryFitWithinRange(
+                text = item.translatedText,
+                paint = paint,
+                maxWidthPx = availWidth,
+                maxHeightPx = availHeight,
+                minSizePx = comfortableMinPx,
+                maxSizePx = targetSizePx,
+                alignment = item.alignment,
+                maxLines = candidateMaxLines
+            )
+            if (fitted != null) {
+                val verticalOffset = ((boxHeight - fitted.height) / 2f).coerceAtLeast(0f)
+                return PreparedDrawItem(
+                    marqueeKey = item.translatedText,
+                    bgRect = bgRect,
+                    clipRect = clipRect,
+                    cornerRadius = cornerRadius,
+                    bgColor = item.backgroundColor,
+                    marqueeMode = MarqueeMode.NONE,
+                    layout = fitted,
+                    drawX = localLeft,
+                    drawY = localTop + verticalOffset
+                )
+            }
+
+            // Still too long -> smooth HORIZONTAL MARQUEE (no "..." ellipsis!)
+            return buildHorizontalMarqueeItem(
+                text = item.translatedText,
+                paint = paint,
+                preferredSizePx = targetSizePx,
+                bgRect = bgRect,
+                clipRect = clipRect,
+                cornerRadius = cornerRadius,
+                bgColor = item.backgroundColor,
+                localLeft = localLeft,
+                localTop = localTop,
+                boxWidth = boxWidth,
+                boxHeight = boxHeight
+            )
         } else {
-            ((boxHeight - fittedLayout.height) / 2f).coerceIn(0f, 3f * density)
+            // Multi-line block: try exact size first with unlimited lines (never ellipsize!)
+            val initial = createStaticLayout(item.translatedText, paint, availWidth, item.alignment, maxLines = Int.MAX_VALUE)
+            if (initial.height <= availHeight) {
+                val verticalOffset = ((boxHeight - initial.height) / 2f).coerceIn(0f, 3f * density)
+                return PreparedDrawItem(
+                    marqueeKey = item.translatedText,
+                    bgRect = bgRect,
+                    clipRect = clipRect,
+                    cornerRadius = cornerRadius,
+                    bgColor = item.backgroundColor,
+                    marqueeMode = MarqueeMode.NONE,
+                    layout = initial,
+                    drawX = localLeft,
+                    drawY = localTop + verticalOffset
+                )
+            }
+
+            // Try gentle shrink down to comfortableMinPx
+            val fitted = tryFitWithinRange(
+                text = item.translatedText,
+                paint = paint,
+                maxWidthPx = availWidth,
+                maxHeightPx = availHeight,
+                minSizePx = comfortableMinPx,
+                maxSizePx = targetSizePx,
+                alignment = item.alignment,
+                maxLines = Int.MAX_VALUE
+            )
+            if (fitted != null) {
+                val verticalOffset = ((boxHeight - fitted.height) / 2f).coerceIn(0f, 3f * density)
+                return PreparedDrawItem(
+                    marqueeKey = item.translatedText,
+                    bgRect = bgRect,
+                    clipRect = clipRect,
+                    cornerRadius = cornerRadius,
+                    bgColor = item.backgroundColor,
+                    marqueeMode = MarqueeMode.NONE,
+                    layout = fitted,
+                    drawX = localLeft,
+                    drawY = localTop + verticalOffset
+                )
+            }
+
+            // Multi-line text still exceeds box height -> choose Horizontal marquee if box is 1-line shallow,
+            // or smooth VERTICAL marquee if box has multi-line height (NEVER use "..."!)
+            val comfortableSize = max(minFontPx, targetSizePx * 0.88f)
+            if (availHeight < comfortableSize * 2.0f) {
+                return buildHorizontalMarqueeItem(
+                    text = item.translatedText,
+                    paint = paint,
+                    preferredSizePx = targetSizePx,
+                    bgRect = bgRect,
+                    clipRect = clipRect,
+                    cornerRadius = cornerRadius,
+                    bgColor = item.backgroundColor,
+                    localLeft = localLeft,
+                    localTop = localTop,
+                    boxWidth = boxWidth,
+                    boxHeight = boxHeight
+                )
+            }
+
+            paint.textSize = comfortableSize
+            val fullLayout = createStaticLayout(
+                text = item.translatedText,
+                paint = paint,
+                widthPx = availWidth,
+                alignment = item.alignment,
+                maxLines = Int.MAX_VALUE
+            )
+            val gapY = max(20f * density, boxHeight * 0.30f)
+            val cyclePy = fullLayout.height + gapY
+
+            return PreparedDrawItem(
+                marqueeKey = item.translatedText,
+                bgRect = bgRect,
+                clipRect = clipRect,
+                cornerRadius = cornerRadius,
+                bgColor = item.backgroundColor,
+                marqueeMode = MarqueeMode.VERTICAL,
+                layout = fullLayout,
+                drawX = localLeft,
+                drawY = localTop,
+                marqueeCyclePx = cyclePy,
+                marqueeSpeedPxPerSec = verticalMarqueeSpeedPxPerSec
+            )
         }
+    }
+
+    private fun buildHorizontalMarqueeItem(
+        text: String,
+        paint: TextPaint,
+        preferredSizePx: Float,
+        bgRect: RectF,
+        clipRect: RectF,
+        cornerRadius: Float,
+        bgColor: Int,
+        localLeft: Float,
+        localTop: Float,
+        boxWidth: Int,
+        boxHeight: Int
+    ): PreparedDrawItem {
+        val singleLine = text.replace(Regex("\\s+"), " ").trim()
+        // Keep crisp readable size that comfortably fits box height vertically
+        val maxVerticalSize = max(minFontPx, boxHeight * 0.72f)
+        val marqueeSize = preferredSizePx.coerceIn(minFontPx, maxVerticalSize)
+        val marqueePaint = TextPaint(paint).apply {
+            textSize = marqueeSize
+        }
+        val textWidth = marqueePaint.measureText(singleLine)
+        val gapPx = max(34f * density, boxWidth * 0.30f)
+        val cyclePx = textWidth + gapPx
+
+        val fm = marqueePaint.fontMetrics
+        val baselineY = localTop + (boxHeight - (fm.descent - fm.ascent)) / 2f - fm.ascent
 
         return PreparedDrawItem(
+            marqueeKey = singleLine,
             bgRect = bgRect,
-            cornerRadius = min(3f * density, boxHeight * 0.14f),
-            bgColor = item.backgroundColor,
-            layout = fittedLayout,
+            clipRect = clipRect,
+            cornerRadius = cornerRadius,
+            bgColor = bgColor,
+            marqueeMode = MarqueeMode.HORIZONTAL,
+            layout = null,
             drawX = localLeft,
-            drawY = localTop + verticalOffset
+            drawY = localTop,
+            singleLineText = singleLine,
+            singleLinePaint = marqueePaint,
+            baselineY = baselineY,
+            marqueeCyclePx = cyclePx,
+            marqueeSpeedPxPerSec = horizontalMarqueeSpeedPxPerSec
         )
     }
 
-    private fun buildFittedLayout(
+    private fun tryFitWithinRange(
         text: String,
         paint: TextPaint,
         maxWidthPx: Int,
         maxHeightPx: Int,
-        preferredSizePx: Float,
+        minSizePx: Float,
+        maxSizePx: Float,
         alignment: Layout.Alignment,
-        preferSingleLine: Boolean
-    ): StaticLayout {
-        // Fast check at exact synchronized size
-        paint.textSize = preferredSizePx
-        val initial = createStaticLayout(text, paint, maxWidthPx, alignment, maxLines = if (preferSingleLine) 1 else 20)
-        if (initial.height <= maxHeightPx && (!preferSingleLine || paint.measureText(text) <= maxWidthPx * 1.03f)) {
-            return initial
-        }
+        maxLines: Int
+    ): StaticLayout? {
+        // Quick lower-bound feasibility check at minSizePx
+        paint.textSize = minSizePx
+        val atMin = createStaticLayout(text, paint, maxWidthPx, alignment, maxLines = maxLines)
+        val fitsAtMin = atMin.height <= maxHeightPx &&
+            (maxLines > 1 || paint.measureText(text) <= maxWidthPx * 1.02f)
+        if (!fitsAtMin) return null
 
-        // Smooth binary search down to keep text synchronized and completely unclipped inside bounds
-        var low = minFontPx
-        var high = preferredSizePx
-        var bestLayout = initial
+        var low = minSizePx
+        var high = maxSizePx
+        var best = atMin
 
-        // Allow multi-line wrap if translated single-line phrase is significantly longer & box has room
-        val allowTwoLines = preferSingleLine && maxHeightPx >= minFontPx * 2.2f
-        val maxLines = when {
-            !preferSingleLine -> 24
-            allowTwoLines -> 2
-            else -> 1
-        }
-
-        repeat(6) {
+        repeat(5) {
             val mid = (low + high) / 2f
             paint.textSize = mid
             val candidate = createStaticLayout(text, paint, maxWidthPx, alignment, maxLines = maxLines)
-            val fitsHeight = candidate.height <= maxHeightPx
-            val fitsWidth = if (maxLines == 1) {
-                paint.measureText(text) <= maxWidthPx * 1.02f
-            } else {
-                candidate.lineCount <= maxLines && fitsHeight
-            }
-
-            if (fitsHeight && fitsWidth) {
-                bestLayout = candidate
+            val fits = candidate.height <= maxHeightPx &&
+                (maxLines > 1 || paint.measureText(text) <= maxWidthPx * 1.02f)
+            if (fits) {
+                best = candidate
                 low = mid
             } else {
                 high = mid
             }
         }
-
-        // Final safeguard with ellipsis if still slightly too tall at minFontPx
-        if (bestLayout.height > maxHeightPx) {
-            paint.textSize = low
-            val safeLines = max(1, (maxHeightPx / (low * 1.2f)).toInt())
-            bestLayout = createStaticLayout(
-                text = text,
-                paint = paint,
-                widthPx = maxWidthPx,
-                alignment = alignment,
-                maxLines = safeLines,
-                ellipsize = true
-            )
-        }
-        return bestLayout
+        return best
     }
 
     private fun createStaticLayout(
@@ -257,40 +478,97 @@ class TranslationOverlayView(context: Context) : View(context) {
         paint: TextPaint,
         widthPx: Int,
         alignment: Layout.Alignment,
-        maxLines: Int,
-        ellipsize: Boolean = false
+        maxLines: Int
     ): StaticLayout {
-        val builder = StaticLayout.Builder.obtain(text, 0, text.length, paint, max(1, widthPx))
+        return StaticLayout.Builder.obtain(text, 0, text.length, paint, max(1, widthPx))
             .setAlignment(alignment)
             .setLineSpacing(0f, 1.05f)
             .setIncludePad(false)
             .setMaxLines(maxLines)
-        if (ellipsize) {
-            builder.setEllipsize(TextUtils.TruncateAt.END)
-        }
-        return builder.build()
+            .build()
     }
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
+
+        val nowMs = if (hasActiveMarquee) SystemClock.uptimeMillis() else 0L
 
         for (item in preparedItems) {
             bgPaint.color = item.bgColor
             canvas.drawRoundRect(item.bgRect, item.cornerRadius, item.cornerRadius, bgPaint)
 
             canvas.save()
-            canvas.translate(item.drawX, item.drawY)
-            item.layout.draw(canvas)
+            canvas.clipRect(item.clipRect)
+
+            when (item.marqueeMode) {
+                MarqueeMode.NONE -> {
+                    item.layout?.let { layout ->
+                        canvas.translate(item.drawX, item.drawY)
+                        layout.draw(canvas)
+                    }
+                }
+
+                MarqueeMode.HORIZONTAL -> {
+                    val p = item.singleLinePaint
+                    if (p != null) {
+                        val startMs = marqueeStartTimes[item.marqueeKey] ?: nowMs
+                        val offset = MarqueeAnimator.computeOffset(
+                            elapsedMs = (nowMs - startMs).coerceAtLeast(0L),
+                            cycleDistancePx = item.marqueeCyclePx,
+                            speedPxPerSec = item.marqueeSpeedPxPerSec,
+                            pauseMs = MarqueeAnimator.HORIZONTAL_PAUSE_MS
+                        )
+                        val x1 = item.drawX - offset
+                        canvas.drawText(item.singleLineText, x1, item.baselineY, p)
+                        val x2 = x1 + item.marqueeCyclePx
+                        if (x2 < item.clipRect.right + 4f) {
+                            canvas.drawText(item.singleLineText, x2, item.baselineY, p)
+                        }
+                    }
+                }
+
+                MarqueeMode.VERTICAL -> {
+                    val layout = item.layout
+                    if (layout != null) {
+                        val startMs = marqueeStartTimes[item.marqueeKey] ?: nowMs
+                        val offset = MarqueeAnimator.computeOffset(
+                            elapsedMs = (nowMs - startMs).coerceAtLeast(0L),
+                            cycleDistancePx = item.marqueeCyclePx,
+                            speedPxPerSec = item.marqueeSpeedPxPerSec,
+                            pauseMs = MarqueeAnimator.VERTICAL_PAUSE_MS
+                        )
+                        val y1 = item.drawY - offset
+                        canvas.save()
+                        canvas.translate(item.drawX, y1)
+                        layout.draw(canvas)
+                        canvas.restore()
+
+                        val y2 = y1 + item.marqueeCyclePx
+                        if (y2 < item.clipRect.bottom + 4f) {
+                            canvas.save()
+                            canvas.translate(item.drawX, y2)
+                            layout.draw(canvas)
+                            canvas.restore()
+                        }
+                    }
+                }
+            }
+
             canvas.restore()
         }
 
         // Draw non-obstructive floating reverse-translation preview above active chat EditText
         reversePreview?.let { banner ->
-            drawReversePreviewBanner(canvas, banner)
+            drawReversePreviewBanner(canvas, banner, nowMs)
+        }
+
+        // Drive smooth 60 FPS animation ONLY while at least one marquee item is active on screen
+        if (hasActiveMarquee && isAttachedToWindow && visibility == VISIBLE) {
+            postInvalidateOnAnimation()
         }
     }
 
-    private fun drawReversePreviewBanner(canvas: Canvas, banner: ReversePreviewBanner) {
+    private fun drawReversePreviewBanner(canvas: Canvas, banner: ReversePreviewBanner, nowMs: Long) {
         val offsetY = viewLocationOnScreen[1]
 
         val marginH = 12f * density
@@ -308,12 +586,13 @@ class TranslationOverlayView(context: Context) : View(context) {
             previewTextPaint,
             textAreaWidth
         )
-            .setMaxLines(3)
-            .setEllipsize(TextUtils.TruncateAt.END)
+            .setMaxLines(Int.MAX_VALUE)
             .setIncludePad(false)
             .build()
 
-        val bannerHeight = max(34f * density, textLayout.height + innerPadV * 2)
+        val maxBannerTextHeight = ceil(previewTextPaint.textSize * 3.8f).toInt()
+        val visibleTextHeight = min(textLayout.height, maxBannerTextHeight)
+        val bannerHeight = max(34f * density, visibleTextHeight + innerPadV * 2)
         val anchorTop = (banner.anchorBounds.top - offsetY).toFloat()
         val bannerBottom = (anchorTop - 8f * density).coerceIn(bannerHeight + 24f * density, height - 16f * density)
         val bannerTop = bannerBottom - bannerHeight
@@ -336,12 +615,43 @@ class TranslationOverlayView(context: Context) : View(context) {
         val badgeTextY = badgeTop + badgeHeight / 2f - (previewLabelPaint.descent() + previewLabelPaint.ascent()) / 2f
         canvas.drawText(badgeText, badgeRect.left + 7f * density, badgeTextY, previewLabelPaint)
 
-        // Reverse translated text
+        // Reverse translated text (auto-scrolls vertically if longer than 3 lines, no "...")
         val textX = badgeRect.right + 8f * density
-        val textY = bannerTop + (bannerHeight - textLayout.height) / 2f
+        val textTop = bannerTop + (bannerHeight - visibleTextHeight) / 2f
+        val textClip = RectF(textX, textTop, bannerRight - innerPadH, textTop + visibleTextHeight)
+
         canvas.save()
-        canvas.translate(textX, textY)
-        textLayout.draw(canvas)
+        canvas.clipRect(textClip)
+        if (textLayout.height > visibleTextHeight) {
+            val key = "rev_${banner.reverseTranslatedText}"
+            val currentNow = if (nowMs > 0L) nowMs else SystemClock.uptimeMillis()
+            val startMs = marqueeStartTimes.getOrPut(key) { currentNow }
+            val cyclePy = textLayout.height + 18f * density
+            val scrollY = MarqueeAnimator.computeOffset(
+                elapsedMs = (currentNow - startMs).coerceAtLeast(0L),
+                cycleDistancePx = cyclePy,
+                speedPxPerSec = verticalMarqueeSpeedPxPerSec,
+                pauseMs = MarqueeAnimator.VERTICAL_PAUSE_MS
+            )
+            canvas.save()
+            canvas.translate(textX, textTop - scrollY)
+            textLayout.draw(canvas)
+            canvas.restore()
+
+            val y2 = textTop - scrollY + cyclePy
+            if (y2 < textClip.bottom + 4f) {
+                canvas.save()
+                canvas.translate(textX, y2)
+                textLayout.draw(canvas)
+                canvas.restore()
+            }
+            if (isAttachedToWindow && visibility == VISIBLE) {
+                postInvalidateOnAnimation()
+            }
+        } else {
+            canvas.translate(textX, textTop)
+            textLayout.draw(canvas)
+        }
         canvas.restore()
     }
 }

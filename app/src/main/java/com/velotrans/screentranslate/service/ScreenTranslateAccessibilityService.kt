@@ -118,6 +118,7 @@ class ScreenTranslateAccessibilityService : AccessibilityService() {
 
     private var fastRepaintJob: Job? = null
     private var translateLoopJob: Job? = null
+    private var positionSyncJob: Job? = null
     private var lastOcrTimestampMs: Long = 0L
 
     override fun onServiceConnected() {
@@ -184,6 +185,22 @@ class ScreenTranslateAccessibilityService : AccessibilityService() {
                     runBackgroundTranslateAndFreshPaint(expectedGen = gen)
                 } catch (e: Exception) {
                     Log.w(TAG, "Translation pass error: ${e.message}")
+                }
+            }
+        }
+
+        // Lightweight coordinate sync ticker (every 350ms ONLY while actively translating an enabled app)
+        // Keeps overlay boxes locked 1:1 when browsers (Opera/Chrome) silently hide/show their URL bar!
+        positionSyncJob?.cancel()
+        positionSyncJob = serviceScope.launch {
+            while (true) {
+                delay(350L)
+                val runtime = TranslationRuntimeBus.state.value
+                if (runtime.status == EngineStatus.ACTIVE_TRANSLATING &&
+                    runtime.translatedNodeCount > 0 &&
+                    !isShadeOpen.get()
+                ) {
+                    fastRepaintSignal.trySend(Unit)
                 }
             }
         }
@@ -307,6 +324,7 @@ class ScreenTranslateAccessibilityService : AccessibilityService() {
         instance = null
         fastRepaintJob?.cancel()
         translateLoopJob?.cancel()
+        positionSyncJob?.cancel()
         fastRepaintSignal.close()
         translateSignal.close()
         serviceScope.cancel()
