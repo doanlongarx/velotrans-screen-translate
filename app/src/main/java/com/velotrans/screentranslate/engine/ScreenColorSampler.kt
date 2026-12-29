@@ -225,14 +225,14 @@ object ScreenColorSampler {
     private fun fallbackStyle(isDark: Boolean): SampledVisualStyle {
         return if (isDark) {
             SampledVisualStyle(
-                backgroundColor = Color.rgb(24, 24, 26),
-                textColor = Color.rgb(242, 242, 244),
+                backgroundColor = Color.rgb(16, 16, 18),
+                textColor = Color.rgb(236, 236, 240),
                 fromLivePixels = false
             )
         } else {
             SampledVisualStyle(
                 backgroundColor = Color.rgb(255, 255, 255),
-                textColor = Color.rgb(26, 26, 28),
+                textColor = Color.rgb(24, 24, 26),
                 fromLivePixels = false
             )
         }

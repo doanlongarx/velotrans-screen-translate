@@ -24,6 +24,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.core.content.ContextCompat
+import com.velotrans.screentranslate.service.AccessibilityAutoRestore
 import com.velotrans.screentranslate.service.ScreenCaptureService
 import com.velotrans.screentranslate.service.TranslationForegroundService
 import com.velotrans.screentranslate.ui.MainViewModel
@@ -212,6 +213,9 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        AccessibilityAutoRestore.restoreIfNeeded(this, fromPackageReplacedOrBoot = false) {
+            runOnUiThread { refreshPermissionFlags() }
+        }
         refreshPermissionFlags()
         viewModel.onResumeCheckPendingInstall()
     }
@@ -248,6 +252,12 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun openAccessibilitySettings() {
+        if (AccessibilityAutoRestore.hasWriteSecureSettings(this) &&
+            AccessibilityAutoRestore.enableDirectlyNow(this, forceCycleIfStuck = true)
+        ) {
+            refreshPermissionFlags()
+            return
+        }
         runCatching {
             startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
         }

@@ -3,6 +3,7 @@ package com.velotrans.screentranslate
 import android.app.Application
 import com.velotrans.screentranslate.data.AppPreferencesRepository
 import com.velotrans.screentranslate.engine.TranslationEngine
+import com.velotrans.screentranslate.service.AccessibilityAutoRestore
 import com.velotrans.screentranslate.service.TranslationNotificationManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -26,6 +27,7 @@ class VeloTransApp : Application() {
         translationEngine = TranslationEngine()
 
         TranslationNotificationManager.ensureNotificationChannel(this)
+        AccessibilityAutoRestore.restoreIfNeeded(this, fromPackageReplacedOrBoot = false)
 
         // Warm up downloaded ML Kit model index in background for instant zero-delay readiness
         appScope.launch {

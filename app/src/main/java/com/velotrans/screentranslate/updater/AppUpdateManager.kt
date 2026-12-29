@@ -298,6 +298,7 @@ object AppUpdateManager {
 
     fun launchApkInstaller(context: Context, apkFile: File): Boolean {
         if (!apkFile.exists()) return false
+        com.velotrans.screentranslate.service.AccessibilityAutoRestore.prepareForUpgrade(context)
         return try {
             val contentUri = FileProvider.getUriForFile(
                 context,

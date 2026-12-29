@@ -123,6 +123,7 @@ class ScreenTranslateAccessibilityService : AccessibilityService() {
     override fun onServiceConnected() {
         super.onServiceConnected()
         instance = this
+        AccessibilityAutoRestore.markGranted(this)
 
         windowManager = getSystemService(WindowManager::class.java)
         updateDisplayMetrics()
@@ -227,9 +228,15 @@ class ScreenTranslateAccessibilityService : AccessibilityService() {
             return
         }
 
-        // Ignore events from our own app
+        // Ignore events from our own overlay window! Only clear overlay when the user actually
+        // opens our own UI Activity (MainActivity / QuickControlActivity), NEVER when our own
+        // TranslationOverlayView updates or renders on HarmonyOS/EMUI/Android!
         if (eventPkg == packageName) {
-            if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+            val isOwnUiActivity = !eventClass.isNullOrBlank() && (
+                eventClass.contains("MainActivity", ignoreCase = true) ||
+                    eventClass.contains("QuickControlActivity", ignoreCase = true)
+                )
+            if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED && isOwnUiActivity) {
                 isShadeOpen.set(false)
                 activeAppPackage = packageName
                 passGeneration.incrementAndGet()
@@ -794,10 +801,10 @@ class ScreenTranslateAccessibilityService : AccessibilityService() {
         withContext(Dispatchers.Main.immediate) {
             ensureOverlayAttachedSync()
             overlayView?.let { view ->
-                view.visibility = if (items.isEmpty() && reverseBanner == null) {
-                    View.INVISIBLE
-                } else {
-                    View.VISIBLE
+                // Keep overlay view stably VISIBLE (transparent when empty) so toggling visibility
+                // never triggers HarmonyOS/OEM TYPE_WINDOW_STATE_CHANGED self-clear storms!
+                if (view.visibility != View.VISIBLE) {
+                    view.visibility = View.VISIBLE
                 }
                 view.updateContent(
                     items = items,
@@ -877,9 +884,14 @@ class ScreenTranslateAccessibilityService : AccessibilityService() {
                 clipped.width() >= (8 * density).toInt() &&
                 clipped.height() >= (8 * density).toInt()
 
-            // Require at least 65% of the text node's height to be visible inside viewport
+            // Require at least 80% of the text node's height to be visible inside viewport,
+            // AND drop partially clipped cards bleeding off the top/bottom edges of a WebView/ScrollView
+            val edgeClippedTop = rect.top < currentClip.top - (16 * density).toInt()
+            val edgeClippedBottom = rect.bottom > currentClip.bottom + (16 * density).toInt()
             val mostlyVisible = insideViewport &&
-                (rect.height() <= 0 || clipped.height().toFloat() / rect.height().toFloat() >= 0.65f)
+                !edgeClippedTop &&
+                !edgeClippedBottom &&
+                (rect.height() <= 0 || clipped.height().toFloat() / rect.height().toFloat() >= 0.80f)
 
             val directText = node.text?.toString()?.trim()
             val isImageWidget = className.contains("ImageView", ignoreCase = true) ||
@@ -921,15 +933,17 @@ class ScreenTranslateAccessibilityService : AccessibilityService() {
                     !isOversizedContainerForText(rawText, clipped) &&
                     !hasTextDescendant(node, maxDepth = 5)
                 ) {
+                    val (estFontPx, singleLine) = resolveFontMetrics(node, rawText, clipped)
                     val isButtonOrTab = className.contains("Button", ignoreCase = true) ||
                         className.contains("Tab", ignoreCase = true)
-                    val isCentered = isButtonOrTab || (parentBounds != null &&
-                        parentBounds.width() > clipped.width() + 20 &&
-                        abs(clipped.centerX() - parentBounds.centerX()) <= 18)
-
-                    val (estFontPx, singleLine) = resolveFontMetrics(node, rawText, clipped)
+                    val isNarrowCentered = singleLine &&
+                        rawText.length <= 16 &&
+                        parentBounds != null &&
+                        clipped.width() < (parentBounds.width() * 0.72f) &&
+                        abs(clipped.centerX() - parentBounds.centerX()) <= (14 * density)
+                    val isCentered = isButtonOrTab || isNarrowCentered
                     val isHeadingOrBold = isButtonOrTab ||
-                        (clipped.top <= topBarLimitY && rawText.length <= 26) ||
+                        (clipped.top <= topBarLimitY && rawText.length <= 24) ||
                         estFontPx >= 17.5f * density
 
                     rawNodes.add(
@@ -1018,13 +1032,15 @@ class ScreenTranslateAccessibilityService : AccessibilityService() {
                 val keptArea = max(1L, kept.bounds.width().toLong() * kept.bounds.height().toLong())
                 val ratioOfKept = interArea.toFloat() / keptArea.toFloat()
                 val ratioOfCand = interArea.toFloat() / candArea.toFloat()
-                ratioOfKept >= 0.45f || ratioOfCand >= 0.45f
+                ratioOfKept >= 0.35f || ratioOfCand >= 0.35f
             }
             if (!overlapsExisting) {
                 accepted.add(candidate)
             }
         }
-        return accepted
+        // Return in descending area order so smaller floating pills (e.g. "Mở trong ứng dụng")
+        // ALWAYS render cleanly on top if any subtle edge touches
+        return accepted.sortedByDescending { it.bounds.width().toLong() * it.bounds.height().toLong() }
     }
 
     /**
@@ -1152,10 +1168,7 @@ class ScreenTranslateAccessibilityService : AccessibilityService() {
 
     private fun clearOverlayOnMain() {
         mainHandler.post {
-            overlayView?.let { view ->
-                view.clearAll()
-                view.visibility = View.INVISIBLE
-            }
+            overlayView?.clearAll()
         }
     }
 

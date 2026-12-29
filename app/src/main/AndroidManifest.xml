@@ -23,6 +23,12 @@
         android:name="android.permission.QUERY_ALL_PACKAGES"
         tools:ignore="QueryAllPackagesPermission" />
 
+    <!-- Auto-restore AccessibilityService across updates & reboots (granted once via ADB) -->
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+    <uses-permission
+        android:name="android.permission.WRITE_SECURE_SETTINGS"
+        tools:ignore="ProtectedPermissions" />
+
     <application
         android:name=".VeloTransApp"
         android:allowBackup="true"
@@ -94,6 +100,18 @@
                 <action android:name="com.velotrans.screentranslate.ACTION_APPLY_REVERSE_DRAFT" />
                 <action android:name="com.velotrans.screentranslate.ACTION_ENABLE_CURRENT_APP" />
                 <action android:name="com.velotrans.screentranslate.ACTION_SWAP_LANGUAGES" />
+            </intent-filter>
+        </receiver>
+
+        <!-- Auto-restore AccessibilityService immediately after APK update or device boot -->
+        <receiver
+            android:name=".service.AccessibilityAutoRestoreReceiver"
+            android:enabled="true"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.QUICKBOOT_POWERON" />
             </intent-filter>
         </receiver>
 
