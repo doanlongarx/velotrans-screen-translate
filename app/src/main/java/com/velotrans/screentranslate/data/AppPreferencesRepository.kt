@@ -41,6 +41,14 @@ class AppPreferencesRepository(context: Context) {
         val customTerms = prefs.getStringSet(KEY_CUSTOM_TECH_TERMS, emptySet())
             ?.toSet() ?: emptySet()
 
+        val excludedLangs = prefs.getStringSet(KEY_EXCLUDED_LANGS, emptySet())
+            ?.map { SupportedLanguages.normalizeCode(it) }
+            ?.filter { SupportedLanguages.isSupportedLanguageCode(it) }
+            ?.toSet() ?: emptySet()
+
+        val dismissedSuggestPkgs = prefs.getStringSet(KEY_DISMISSED_SUGGEST_PKGS, emptySet())
+            ?.toSet() ?: emptySet()
+
         val blockedPkgs = prefs.getStringSet(KEY_USER_BLOCKED_PKGS, emptySet())
             ?.toSet() ?: emptySet()
 
@@ -50,6 +58,9 @@ class AppPreferencesRepository(context: Context) {
             masterEnabled = prefs.getBoolean(KEY_MASTER_ENABLED, true),
             sourceLanguage = sourceLang,
             targetLanguage = targetLang,
+            excludedLanguages = excludedLangs,
+            autoSuggestForeignApps = prefs.getBoolean(KEY_AUTO_SUGGEST_FOREIGN, true),
+            dismissedSuggestPackages = dismissedSuggestPkgs,
             bidirectionalEnabled = prefs.getBoolean(KEY_BIDIRECTIONAL, false),
             autoBidirectionalForMessaging = prefs.getBoolean(KEY_AUTO_BIDI_MESSAGING, true),
             preserveTechnicalTerms = prefs.getBoolean(KEY_PRESERVE_TECH_TERMS, true),
@@ -74,6 +85,9 @@ class AppPreferencesRepository(context: Context) {
             .putString(KEY_SOURCE_LANG, s.sourceLanguage)
             .putString(KEY_TARGET_LANG, s.targetLanguage)
             .putBoolean(KEY_TARGET_INITIALIZED, true)
+            .putStringSet(KEY_EXCLUDED_LANGS, s.excludedLanguages)
+            .putBoolean(KEY_AUTO_SUGGEST_FOREIGN, s.autoSuggestForeignApps)
+            .putStringSet(KEY_DISMISSED_SUGGEST_PKGS, s.dismissedSuggestPackages)
             .putBoolean(KEY_BIDIRECTIONAL, s.bidirectionalEnabled)
             .putBoolean(KEY_AUTO_BIDI_MESSAGING, s.autoBidirectionalForMessaging)
             .putBoolean(KEY_PRESERVE_TECH_TERMS, s.preserveTechnicalTerms)
@@ -103,6 +117,32 @@ class AppPreferencesRepository(context: Context) {
 
     fun setTargetLanguage(code: String) = updateAndPersist {
         if (code == SupportedLanguages.AUTO_CODE) it else it.copy(targetLanguage = code)
+    }
+
+    fun addExcludedLanguage(code: String) {
+        val normalized = SupportedLanguages.normalizeCode(code)
+        if (!SupportedLanguages.isSupportedLanguageCode(normalized)) return
+        updateAndPersist { it.copy(excludedLanguages = it.excludedLanguages + normalized) }
+    }
+
+    fun removeExcludedLanguage(code: String) {
+        val normalized = SupportedLanguages.normalizeCode(code)
+        updateAndPersist { it.copy(excludedLanguages = it.excludedLanguages - normalized - code) }
+    }
+
+    fun setAutoSuggestForeignApps(enabled: Boolean) = updateAndPersist {
+        it.copy(autoSuggestForeignApps = enabled)
+    }
+
+    fun dismissSuggestPackageForever(packageName: String) {
+        if (packageName.isBlank()) return
+        updateAndPersist {
+            it.copy(dismissedSuggestPackages = it.dismissedSuggestPackages + packageName)
+        }
+    }
+
+    fun clearDismissedSuggestPackages() = updateAndPersist {
+        it.copy(dismissedSuggestPackages = emptySet())
     }
 
     fun setBidirectionalEnabled(enabled: Boolean) = updateAndPersist {
@@ -188,6 +228,9 @@ class AppPreferencesRepository(context: Context) {
         private const val KEY_SOURCE_LANG = "source_lang"
         private const val KEY_TARGET_LANG = "target_lang"
         private const val KEY_TARGET_INITIALIZED = "target_lang_initialized"
+        private const val KEY_EXCLUDED_LANGS = "excluded_languages"
+        private const val KEY_AUTO_SUGGEST_FOREIGN = "auto_suggest_foreign_apps"
+        private const val KEY_DISMISSED_SUGGEST_PKGS = "dismissed_suggest_pkgs"
         private const val KEY_BIDIRECTIONAL = "bidirectional_enabled"
         private const val KEY_AUTO_BIDI_MESSAGING = "auto_bidi_messaging"
         private const val KEY_PRESERVE_TECH_TERMS = "preserve_tech_terms"

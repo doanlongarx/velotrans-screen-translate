@@ -10,6 +10,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.provider.Settings
 import android.text.Layout
 import android.util.DisplayMetrics
@@ -32,6 +33,7 @@ import com.velotrans.screentranslate.engine.ScreenColorSampler
 import com.velotrans.screentranslate.engine.SecurityGuard
 import com.velotrans.screentranslate.engine.SettingsScreenDetector
 import com.velotrans.screentranslate.engine.TranslationResult
+import com.velotrans.screentranslate.overlay.ForeignAppSuggestController
 import com.velotrans.screentranslate.overlay.OverlayTextItem
 import com.velotrans.screentranslate.overlay.ReversePreviewBanner
 import com.velotrans.screentranslate.overlay.TranslationOverlayView
@@ -44,6 +46,7 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.abs
@@ -56,6 +59,8 @@ private data class ExtractedNode(
     val id: String,
     val text: String,
     val bounds: Rect,
+    val viewportClip: Rect,
+    val insideScrollable: Boolean,
     val estimatedFontPx: Float,
     val isSingleLine: Boolean,
     val isBold: Boolean,
@@ -70,6 +75,7 @@ private data class ExtractedDraftNode(
 private data class ExtractionSnapshot(
     val packageName: String,
     val textNodes: List<ExtractedNode>,
+    val lookaheadTexts: List<String>,
     val topBarTexts: List<String>,
     val viewIds: List<String>,
     val hasPasswordField: Boolean,
@@ -79,15 +85,20 @@ private data class ExtractionSnapshot(
 private data class TraversalItem(
     val node: AccessibilityNodeInfo,
     val parentBounds: Rect?,
-    val clipRect: Rect
+    val clipRect: Rect,
+    val insideScrollable: Boolean,
+    val insideWebView: Boolean
 )
 
 /**
  * Core zero-latency real-time screen translation AccessibilityService.
- * Uses a 2-phase rendering pipeline:
- *  - Phase A (Instant < 5ms): Synchronous L1 cache repaint so translated text sticks at 60 FPS during scrolling.
- *  - Phase B (Background): Translates uncached texts (Offline ML Kit or single-POST multi-q online),
- *    then RE-EXTRACTS live bounds right before painting so text NEVER renders at stale pre-scroll coordinates!
+ * - Seamless 55 FPS active scroll tracking + viewport-clipped rendering so translated text glides
+ *   pixel-locked over scrolling pages without exposing original text.
+ * - Predictive Lookahead Pre-Translation warms upcoming off-screen WebView / RecyclerView texts
+ *   in L1 RAM cache BEFORE the user scrolls to them.
+ * - Respects Excluded Languages (never translates excluded languages or target language).
+ * - Automatically suggests enabling translation when opening any unselected app that uses a
+ *   non-excluded foreign language.
  */
 class ScreenTranslateAccessibilityService : AccessibilityService() {
 
@@ -97,6 +108,7 @@ class ScreenTranslateAccessibilityService : AccessibilityService() {
     private var windowManager: WindowManager? = null
     @Volatile
     private var overlayView: TranslationOverlayView? = null
+    private var suggestController: ForeignAppSuggestController? = null
 
     @Volatile
     private var activeAppPackage: String? = null
@@ -109,16 +121,27 @@ class ScreenTranslateAccessibilityService : AccessibilityService() {
     private var statusBarHeightPx: Int = 72
     private var density: Float = 3f
 
-    // Separate conflated channels: fastRepaint tracks live scroll at 60 FPS; translateChannel settles & translates uncached text
     private val fastRepaintSignal = Channel<Unit>(Channel.CONFLATED)
     private val translateSignal = Channel<Long>(Channel.CONFLATED)
     private val passGeneration = AtomicLong(0L)
     private val isShadeOpen = AtomicBoolean(false)
     private val lastScrollEventMs = AtomicLong(0L)
+    private val lastDeltaEventMs = AtomicLong(0L)
+    private val activeScrollUntilMs = AtomicLong(0L)
+    private val lastWebViewScrollY = AtomicLong(-1L)
+
+    // Tracks last anchored node Y positions to auto-detect CSS sticky headers & reject stale pre-scroll trees!
+    private val lastAnchoredYByText = ConcurrentHashMap<String, Int>()
+    private val stickyTexts = ConcurrentHashMap.newKeySet<String>()
+
+    // Packages snoozed for the current session via "Để sau" on the foreign-app suggest banner
+    private val sessionSnoozedSuggestPackages = ConcurrentHashMap.newKeySet<String>()
+    private val lastSuggestCheckMsByPkg = ConcurrentHashMap<String, Long>()
 
     private var fastRepaintJob: Job? = null
     private var translateLoopJob: Job? = null
     private var positionSyncJob: Job? = null
+    private var lookaheadJob: Job? = null
     private var lastOcrTimestampMs: Long = 0L
 
     override fun onServiceConnected() {
@@ -127,6 +150,9 @@ class ScreenTranslateAccessibilityService : AccessibilityService() {
         AccessibilityAutoRestore.markGranted(this)
 
         windowManager = getSystemService(WindowManager::class.java)
+        windowManager?.let { wm ->
+            suggestController = ForeignAppSuggestController(this, wm)
+        }
         updateDisplayMetrics()
         launcherPackages = resolveLauncherPackages()
 
@@ -173,10 +199,10 @@ class ScreenTranslateAccessibilityService : AccessibilityService() {
                 }
                 while (translateSignal.tryReceive().isSuccess) { /* conflate */ }
 
-                // If the user is still mid-fling scrolling, wait briefly for scroll to settle
-                val sinceScroll = System.currentTimeMillis() - lastScrollEventMs.get()
-                if (sinceScroll in 0L until 130L) {
-                    delay(130L - sinceScroll)
+                // Brief settle wait only when mid-scroll so we don't fire redundant HTTP calls during a fling
+                val sinceScroll = SystemClock.uptimeMillis() - lastScrollEventMs.get()
+                if (sinceScroll in 0L until 70L) {
+                    delay(70L - sinceScroll)
                     while (translateSignal.tryReceive().isSuccess) { /* conflate */ }
                 }
 
@@ -189,18 +215,24 @@ class ScreenTranslateAccessibilityService : AccessibilityService() {
             }
         }
 
-        // Lightweight coordinate sync ticker (every 350ms ONLY while actively translating an enabled app)
-        // Keeps overlay boxes locked 1:1 when browsers (Opera/Chrome) silently hide/show their URL bar!
+        // Dynamic coordinate-sync ticker:
+        // - During active scroll/fling (~950ms window): 18ms (~55 FPS!) pure-cache coordinate lock
+        //   so translated text glides seamlessly over original text without exposing a single frame!
+        // - When stationary: 320ms low-power sync catches browser URL-bar auto-collapse cleanly.
         positionSyncJob?.cancel()
         positionSyncJob = serviceScope.launch {
             while (true) {
-                delay(350L)
+                val now = SystemClock.uptimeMillis()
+                val scrollingNow = now < activeScrollUntilMs.get()
+                delay(if (scrollingNow) 18L else 320L)
+
                 val runtime = TranslationRuntimeBus.state.value
                 if (runtime.status == EngineStatus.ACTIVE_TRANSLATING &&
-                    runtime.translatedNodeCount > 0 &&
                     !isShadeOpen.get()
                 ) {
-                    fastRepaintSignal.trySend(Unit)
+                    if (scrollingNow || runtime.translatedNodeCount > 0) {
+                        fastRepaintSignal.trySend(Unit)
+                    }
                 }
             }
         }
@@ -212,14 +244,15 @@ class ScreenTranslateAccessibilityService : AccessibilityService() {
         val eventPkg = event.packageName?.toString()
         val eventClass = event.className?.toString()
 
-        // Monitor window-list changes so closing NotificationShade / Lockscreen IMMEDIATELY restores translation!
+        // Monitor window-list changes so closing NotificationShade / Lockscreen IMMEDIATELY restores translation
         if (event.eventType == AccessibilityEvent.TYPE_WINDOWS_CHANGED) {
             val shadeCovering = isSystemOverlayCoveringScreen()
             if (shadeCovering) {
                 isShadeOpen.set(true)
                 clearOverlayOnMain()
+                suggestController?.dismiss()
             } else if (isShadeOpen.getAndSet(false)) {
-                requestFullRefresh(debounceMs = 20L)
+                requestFullRefresh(debounceMs = 15L)
             }
             return
         }
@@ -233,8 +266,9 @@ class ScreenTranslateAccessibilityService : AccessibilityService() {
                 ) {
                     isShadeOpen.set(true)
                     clearOverlayOnMain()
+                    suggestController?.dismiss()
                 } else if (!isSystemOverlayCoveringScreen() && isShadeOpen.getAndSet(false)) {
-                    requestFullRefresh(debounceMs = 20L)
+                    requestFullRefresh(debounceMs = 15L)
                 }
             }
             return
@@ -245,9 +279,7 @@ class ScreenTranslateAccessibilityService : AccessibilityService() {
             return
         }
 
-        // Ignore events from our own overlay window! Only clear overlay when the user actually
-        // opens our own UI Activity (MainActivity / QuickControlActivity), NEVER when our own
-        // TranslationOverlayView updates or renders on HarmonyOS/EMUI/Android!
+        // Ignore events from our own overlay / suggest banner! Only clear when user opens MainActivity / QuickControlActivity
         if (eventPkg == packageName) {
             val isOwnUiActivity = !eventClass.isNullOrBlank() && (
                 eventClass.contains("MainActivity", ignoreCase = true) ||
@@ -258,6 +290,7 @@ class ScreenTranslateAccessibilityService : AccessibilityService() {
                 activeAppPackage = packageName
                 passGeneration.incrementAndGet()
                 clearOverlayOnMain()
+                suggestController?.dismiss()
                 updateIdleState(
                     VeloTransApp.instance.prefsRepository.current,
                     packageName,
@@ -281,7 +314,13 @@ class ScreenTranslateAccessibilityService : AccessibilityService() {
                 }
                 if (switchedApp) {
                     passGeneration.incrementAndGet()
+                    lastWebViewScrollY.set(-1L)
+                    lastAnchoredYByText.clear()
+                    stickyTexts.clear()
                     clearOverlayOnMain()
+                    if (suggestController?.showingForPackage != eventPkg) {
+                        suggestController?.dismiss()
+                    }
                     TranslationRuntimeBus.update {
                         it.copy(
                             detectedConversationLang = null,
@@ -291,27 +330,58 @@ class ScreenTranslateAccessibilityService : AccessibilityService() {
                     }
                 }
             }
-            requestFullRefresh(debounceMs = 25L)
+            requestFullRefresh(debounceMs = 20L)
             return
         }
 
         if (event.eventType == AccessibilityEvent.TYPE_VIEW_SCROLLED) {
-            lastScrollEventMs.set(System.currentTimeMillis())
-            // Phase A: Instantly reposition cached translations at 60 FPS
+            val now = SystemClock.uptimeMillis()
+            lastScrollEventMs.set(now)
+            activeScrollUntilMs.set(now + 950L)
+
+            val rawDx = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) event.scrollDeltaX else -1
+            val rawDy = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) event.scrollDeltaY else -1
+            val hasDirectDelta = (rawDy != -1 && rawDy != 0) || (rawDx != -1 && rawDx != 0)
+
+            if (hasDirectDelta) {
+                lastDeltaEventMs.set(now)
+                val dx = if (rawDx != -1) rawDx.toFloat() else 0f
+                val dy = if (rawDy != -1) rawDy.toFloat() else 0f
+                // INSTANT GPU-LEVEL 1:1 SCROLL SHIFT (< 0.1ms on Main thread, ZERO IPC lag!)
+                overlayView?.applyLiveScrollDelta(dx, dy)
+            } else {
+                // Fallback for WebViews that report scrollY without scrollDeltaY
+                val sy = event.scrollY
+                if (sy >= 0) {
+                    val prevSy = lastWebViewScrollY.getAndSet(sy.toLong())
+                    // Only apply scrollY delta if direct scrollDeltaY wasn't already shifting us!
+                    if (prevSy >= 0L && (now - lastDeltaEventMs.get()) > 260L) {
+                        val deltaY = (sy - prevSy).toFloat()
+                        if (abs(deltaY) in 1f..2200f) {
+                            overlayView?.applyLiveScrollDelta(0f, deltaY)
+                        }
+                    }
+                }
+            }
+
+            // Re-anchor with fresh tree coordinates as soon as Chromium/RecyclerView flushes bounds
             fastRepaintSignal.trySend(Unit)
-            // Phase B: Translate newly scrolled-in texts once scroll settles
-            translateSignal.trySend(140L)
+            translateSignal.trySend(90L)
             return
         }
 
         // Content changed / text changed / focus changed
+        val now = SystemClock.uptimeMillis()
+        // Brief scroll-lock window handles smooth animations / browser toolbar hide
+        activeScrollUntilMs.set(max(activeScrollUntilMs.get(), now + 260L))
         fastRepaintSignal.trySend(Unit)
-        val settleDelay = if (event.eventType == AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED) 80L else 55L
+        val settleDelay = if (event.eventType == AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED) 75L else 45L
         translateSignal.trySend(settleDelay)
     }
 
     override fun onInterrupt() {
         clearOverlayOnMain()
+        suggestController?.dismiss()
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
@@ -325,9 +395,11 @@ class ScreenTranslateAccessibilityService : AccessibilityService() {
         fastRepaintJob?.cancel()
         translateLoopJob?.cancel()
         positionSyncJob?.cancel()
+        lookaheadJob?.cancel()
         fastRepaintSignal.close()
         translateSignal.close()
         serviceScope.cancel()
+        suggestController?.dismiss()
         detachPassThroughOverlay()
         TranslationRuntimeBus.update {
             it.copy(
@@ -347,6 +419,7 @@ class ScreenTranslateAccessibilityService : AccessibilityService() {
     fun forceClearOverlay() {
         passGeneration.incrementAndGet()
         clearOverlayOnMain()
+        suggestController?.dismiss()
     }
 
     fun applyPendingReverseDraftToInput(): Boolean {
@@ -376,7 +449,7 @@ class ScreenTranslateAccessibilityService : AccessibilityService() {
     private fun isSystemOverlayCoveringScreen(): Boolean {
         return try {
             val allWindows = windows ?: return false
-            val hasFullSystemCover = allWindows.any { win ->
+            allWindows.any { win ->
                 if (win.type != AccessibilityWindowInfo.TYPE_SYSTEM) return@any false
                 val r = Rect()
                 win.getBoundsInScreen(r)
@@ -385,7 +458,6 @@ class ScreenTranslateAccessibilityService : AccessibilityService() {
                     r.height() > (screenHeightPx * 0.45f) &&
                     r.width() > (screenWidthPx * 0.6f)
             }
-            hasFullSystemCover
         } catch (_: Exception) {
             false
         }
@@ -419,8 +491,9 @@ class ScreenTranslateAccessibilityService : AccessibilityService() {
     }
 
     /**
-     * Phase A: Ultra-fast synchronous cache repaint (< 4ms) so already-translated text moves
-     * lock-step with the page during scrolling with ZERO ghosting or stale coordinates!
+     * Phase A (55 FPS Scroll-Lock Pass, < 3ms):
+     * Reads current live Accessibility node rects and immediately repaints ALL cached translations
+     * (including lookahead pre-translated items!) clipped smoothly to the live WebView/ScrollView viewport.
      */
     private suspend fun runFastCacheRepaintPass() {
         if (isShadeOpen.get() || isSystemOverlayCoveringScreen()) {
@@ -444,7 +517,7 @@ class ScreenTranslateAccessibilityService : AccessibilityService() {
             return
         }
 
-        val snapshot = extractWindowSnapshot(root, pkg)
+        val snapshot = extractWindowSnapshot(root, pkg, collectLookahead = false)
         if (snapshot.hasPasswordField) {
             clearOverlayOnMain()
             return
@@ -460,27 +533,46 @@ class ScreenTranslateAccessibilityService : AccessibilityService() {
             return
         }
 
+        // ANTI-STALE-TREE GUARD:
+        // If our GPU overlay has shifted via live scrollDeltaY, and Chromium/Android STILL handed back
+        // the exact same stale pre-scroll node coordinates, DO NOT snap the overlay backward!
+        val activeShiftY = abs(overlayView?.liveScrollShiftY ?: 0f)
+        val sinceScrollMs = SystemClock.uptimeMillis() - lastScrollEventMs.get()
+        if (activeShiftY > 14f && sinceScrollMs < 220L && isSnapshotStaleComparedToLastAnchor(snapshot.textNodes)) {
+            return
+        }
+
+        updateStickyDetectionAndAnchors(snapshot.textNodes)
+
         val effectiveSource = settings.getEffectiveSourceLang(pkg)
         val effectiveTarget = settings.getEffectiveTargetLang(pkg)
-        val (cachedHits, _) = app.translationEngine.lookupCacheInstant(
+        val effectiveExcluded = settings.getEffectiveExcludedLanguages(pkg)
+
+        val (cachedHits, misses) = app.translationEngine.lookupCacheInstant(
             texts = snapshot.textNodes.map { it.text },
             configuredSourceLang = effectiveSource,
             targetLang = effectiveTarget,
             preserveTechnicalTerms = settings.preserveTechnicalTerms,
-            customTechnicalTerms = settings.customTechnicalTerms
+            customTechnicalTerms = settings.customTechnicalTerms,
+            excludedLanguages = effectiveExcluded
         )
 
         val overlayItems = buildOverlayItems(snapshot.textNodes, cachedHits)
         renderOverlayOnMain(overlayItems, settings.fontScalePercent, reverseBanner = null)
+
+        if (misses.isNotEmpty()) {
+            translateSignal.trySend(60L)
+        }
     }
 
     /**
-     * Phase B: Full pass that validates security/settings, translates any uncached texts,
-     * and ALWAYS re-extracts fresh live screen coordinates right before painting!
+     * Phase B: Validates security/settings, handles Auto-Suggest on unselected foreign-language apps,
+     * translates uncached visible texts, re-queries live bounds, and warms off-screen lookahead items!
      */
     private suspend fun runBackgroundTranslateAndFreshPaint(expectedGen: Long) {
         if (isShadeOpen.get() || isSystemOverlayCoveringScreen()) {
             clearOverlayOnMain()
+            suggestController?.dismiss()
             return
         }
 
@@ -497,6 +589,7 @@ class ScreenTranslateAccessibilityService : AccessibilityService() {
 
         if (pkg == packageName || pkg in launcherPackages || pkg == SYSTEM_UI_PACKAGE) {
             clearOverlayOnMain()
+            suggestController?.dismiss()
             updateIdleState(settings, pkg, EngineStatus.IDLE_UNSELECTED_APP)
             return
         }
@@ -508,6 +601,7 @@ class ScreenTranslateAccessibilityService : AccessibilityService() {
         val pkgSecurity = SecurityGuard.checkPackage(pkg, appLabel, settings.userBlockedPackages)
         if (pkgSecurity.isBlocked) {
             clearOverlayOnMain()
+            suggestController?.dismiss()
             ScreenColorSampler.clearFrame()
             TranslationRuntimeBus.update {
                 it.copy(
@@ -526,12 +620,14 @@ class ScreenTranslateAccessibilityService : AccessibilityService() {
 
         val effectiveSource = settings.getEffectiveSourceLang(pkg)
         val effectiveTarget = settings.getEffectiveTargetLang(pkg)
+        val effectiveExcluded = settings.getEffectiveExcludedLanguages(pkg)
         val isMessaging = MessagingAppDetector.isMessagingApp(pkg)
         val (effectiveBidi, isAutoMessagingBidi) = resolveEffectiveBidirectional(settings, pkg, isMessaging)
 
         // 2. Master ON/OFF Check
         if (!settings.masterEnabled) {
             clearOverlayOnMain()
+            suggestController?.dismiss()
             TranslationRuntimeBus.update {
                 it.copy(
                     activePackage = pkg,
@@ -548,7 +644,7 @@ class ScreenTranslateAccessibilityService : AccessibilityService() {
             return
         }
 
-        // 3. Per-App Auto-Translate Check
+        // 3. Per-App Auto-Translate Check + Smart Auto-Suggest when opening an unselected foreign-language app!
         if (!settings.isAppAutoTranslateEnabled(pkg)) {
             clearOverlayOnMain()
             TranslationRuntimeBus.update {
@@ -564,7 +660,22 @@ class ScreenTranslateAccessibilityService : AccessibilityService() {
                     translatedNodeCount = 0
                 )
             }
+            if (root != null && settings.autoSuggestForeignApps) {
+                maybeSuggestTranslationForUnselectedApp(
+                    root = root,
+                    pkg = pkg,
+                    appLabel = appLabel,
+                    settings = settings,
+                    effectiveTarget = effectiveTarget,
+                    effectiveExcluded = effectiveExcluded
+                )
+            }
             return
+        }
+
+        // App IS enabled for translation -> dismiss any lingering suggest banner for it
+        if (suggestController?.showingForPackage == pkg) {
+            suggestController?.dismiss()
         }
 
         if (root == null) {
@@ -572,8 +683,8 @@ class ScreenTranslateAccessibilityService : AccessibilityService() {
             return
         }
 
-        // 4. Extract live accessibility tree
-        val snapshot = extractWindowSnapshot(root, pkg)
+        // 4. Extract live accessibility tree + off-screen lookahead texts
+        val snapshot = extractWindowSnapshot(root, pkg, collectLookahead = true)
 
         // 5. Runtime Security Screen Check (Password inputs, Biometric, PIN/OTP)
         val screenSecurity = SecurityGuard.checkRuntimeScreen(
@@ -625,7 +736,7 @@ class ScreenTranslateAccessibilityService : AccessibilityService() {
 
         val engine = app.translationEngine
 
-        // 7. Primary Accessibility nodes OR OCR fallback when view exposes zero text (games/images)
+        // 7. Primary Accessibility nodes OR OCR fallback for games/canvas/images
         val usedOcr: Boolean
         val candidates: List<ExtractedNode> = if (snapshot.textNodes.isNotEmpty()) {
             usedOcr = false
@@ -635,6 +746,7 @@ class ScreenTranslateAccessibilityService : AccessibilityService() {
             if (now - lastOcrTimestampMs >= 320L) {
                 lastOcrTimestampMs = now
                 usedOcr = true
+                val fullViewport = Rect(0, statusBarHeightPx, screenWidthPx, screenHeightPx)
                 ScreenColorSampler.recognizeTextFromLatestFrame(effectiveSource).mapIndexed { idx, block ->
                     val lines = max(1, block.text.count { it == '\n' } + 1)
                     val estSize = ((block.bounds.height() / lines.toFloat()) * 0.65f)
@@ -643,6 +755,8 @@ class ScreenTranslateAccessibilityService : AccessibilityService() {
                         id = "ocr_$idx",
                         text = block.text,
                         bounds = block.bounds,
+                        viewportClip = fullViewport,
+                        insideScrollable = false,
                         estimatedFontPx = estSize,
                         isSingleLine = lines == 1,
                         isBold = false,
@@ -658,47 +772,48 @@ class ScreenTranslateAccessibilityService : AccessibilityService() {
             emptyList()
         }
 
-        // 8. Translate (returns instant L1 cache hits + newly translated results)
+        // 8. Translate visible texts (respecting excludedLanguages!)
         val translations = engine.translateBatch(
             texts = candidates.map { it.text },
             configuredSourceLang = effectiveSource,
             targetLang = effectiveTarget,
             preserveTechnicalTerms = settings.preserveTechnicalTerms,
-            customTechnicalTerms = settings.customTechnicalTerms
+            customTechnicalTerms = settings.customTechnicalTerms,
+            excludedLanguages = effectiveExcluded
         )
 
         if (passGeneration.get() != expectedGen || isShadeOpen.get() || isSystemOverlayCoveringScreen()) {
             return
         }
 
-        // 9. CRITICAL ANTI-MISALIGNMENT STEP:
-        //    Re-query FRESH LIVE node bounds right after translation returns so if the user scrolled
-        //    even 1 pixel while translation was in flight, text ALWAYS paints on its EXACT LIVE Rect!
+        // 9. Re-query FRESH LIVE bounds right before painting so boxes NEVER land at stale positions
         val liveNodes: List<ExtractedNode>
         val liveTranslations: Map<String, TranslationResult>
         val liveDraft: ExtractedDraftNode?
+        val lookaheadTexts: List<String>
 
         if (!usedOcr) {
             val freshRoot = findActiveApplicationRoot()
             val freshPkg = freshRoot?.packageName?.toString()
             if (freshRoot != null && freshPkg == pkg) {
-                val freshSnapshot = extractWindowSnapshot(freshRoot, pkg)
+                val freshSnapshot = extractWindowSnapshot(freshRoot, pkg, collectLookahead = true)
                 if (freshSnapshot.hasPasswordField) {
                     clearOverlayOnMain()
                     return
                 }
                 liveNodes = freshSnapshot.textNodes
                 liveDraft = freshSnapshot.focusedEditableDraft
+                lookaheadTexts = freshSnapshot.lookaheadTexts
                 val (freshHits, _) = engine.lookupCacheInstant(
                     texts = liveNodes.map { it.text },
                     configuredSourceLang = effectiveSource,
                     targetLang = effectiveTarget,
                     preserveTechnicalTerms = settings.preserveTechnicalTerms,
-                    customTechnicalTerms = settings.customTechnicalTerms
+                    customTechnicalTerms = settings.customTechnicalTerms,
+                    excludedLanguages = effectiveExcluded
                 )
                 liveTranslations = if (freshHits.isNotEmpty()) freshHits else translations
             } else {
-                // User already left this app! Abort cleanly.
                 clearOverlayOnMain()
                 return
             }
@@ -706,12 +821,13 @@ class ScreenTranslateAccessibilityService : AccessibilityService() {
             liveNodes = candidates
             liveTranslations = translations
             liveDraft = snapshot.focusedEditableDraft
+            lookaheadTexts = emptyList()
         }
 
         val detectedLangCounts = HashMap<String, Int>()
         for (res in liveTranslations.values) {
             res.detectedSourceLang?.let { lang ->
-                if (lang != effectiveTarget) {
+                if (lang !in effectiveExcluded) {
                     detectedLangCounts[lang] = (detectedLangCounts[lang] ?: 0) + 1
                 }
             }
@@ -740,7 +856,8 @@ class ScreenTranslateAccessibilityService : AccessibilityService() {
                     configuredSourceLang = effectiveTarget,
                     targetLang = reverseTarget,
                     preserveTechnicalTerms = settings.preserveTechnicalTerms,
-                    customTechnicalTerms = settings.customTechnicalTerms
+                    customTechnicalTerms = settings.customTechnicalTerms,
+                    excludedLanguages = emptySet()
                 )
                 if (revResult != null) {
                     val tgtShort = SupportedLanguages.findByCode(effectiveTarget).shortCode
@@ -761,6 +878,7 @@ class ScreenTranslateAccessibilityService : AccessibilityService() {
         }
 
         val elapsedMs = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(1L)
+        updateStickyDetectionAndAnchors(liveNodes)
         renderOverlayOnMain(overlayItems, settings.fontScalePercent, reverseBanner)
 
         TranslationRuntimeBus.update {
@@ -781,6 +899,115 @@ class ScreenTranslateAccessibilityService : AccessibilityService() {
                 pendingReverseTranslated = pendingRev
             )
         }
+
+        // 11. PREDICTIVE LOOKAHEAD PRE-TRANSLATION:
+        // Silently pre-translate upcoming off-screen WebView / RecyclerView texts into L1 cache
+        // BEFORE the user scrolls to them, so scrolling reveals already-translated text seamlessly!
+        if (lookaheadTexts.isNotEmpty()) {
+            scheduleLookaheadPretranslation(
+                upcomingTexts = lookaheadTexts,
+                sourceLang = effectiveSource,
+                targetLang = effectiveTarget,
+                preserveTech = settings.preserveTechnicalTerms,
+                customTerms = settings.customTechnicalTerms,
+                excludedLangs = effectiveExcluded
+            )
+        }
+    }
+
+    private fun scheduleLookaheadPretranslation(
+        upcomingTexts: List<String>,
+        sourceLang: String,
+        targetLang: String,
+        preserveTech: Boolean,
+        customTerms: Set<String>,
+        excludedLangs: Set<String>
+    ) {
+        if (lookaheadJob?.isActive == true) return
+        lookaheadJob = serviceScope.launch(Dispatchers.Default) {
+            try {
+                VeloTransApp.instance.translationEngine.pretranslateLookahead(
+                    upcomingTexts = upcomingTexts,
+                    configuredSourceLang = sourceLang,
+                    targetLang = targetLang,
+                    preserveTechnicalTerms = preserveTech,
+                    customTechnicalTerms = customTerms,
+                    excludedLanguages = excludedLangs
+                )
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    /**
+     * Checks an unselected non-banking app for visible text in any language NOT in [effectiveExcluded].
+     * If detected, displays a non-intrusive top floating prompt asking whether to enable translation!
+     */
+    private suspend fun maybeSuggestTranslationForUnselectedApp(
+        root: AccessibilityNodeInfo,
+        pkg: String,
+        appLabel: String,
+        settings: GlobalSettings,
+        effectiveTarget: String,
+        effectiveExcluded: Set<String>
+    ) {
+        if (pkg in settings.dismissedSuggestPackages) return
+        if (pkg in sessionSnoozedSuggestPackages) return
+        if (suggestController?.showingForPackage == pkg) return
+
+        // Throttle detection checks per package to at most once every 3.5 seconds
+        val now = SystemClock.uptimeMillis()
+        val lastCheck = lastSuggestCheckMsByPkg[pkg] ?: 0L
+        if (now - lastCheck < 3500L) return
+        lastSuggestCheckMsByPkg[pkg] = now
+
+        val snapshot = extractWindowSnapshot(root, pkg, collectLookahead = false)
+        if (snapshot.hasPasswordField || snapshot.textNodes.isEmpty()) return
+
+        // Don't prompt while inside an app's Settings screen if user chose to skip Settings
+        if (settings.skipAppSettingsScreens && SettingsScreenDetector.isSettingsScreen(
+                packageName = pkg,
+                activityClassName = activeActivityClass,
+                topBarTexts = snapshot.topBarTexts,
+                viewIds = snapshot.viewIds
+            )
+        ) {
+            return
+        }
+
+        val detection = VeloTransApp.instance.translationEngine.detectDominantForeignLanguage(
+            texts = snapshot.textNodes.map { it.text },
+            excludedLanguages = effectiveExcluded
+        ) ?: return
+
+        // Double-check the user is still inside this exact app and shade isn't open
+        if (activeAppPackage != pkg || isShadeOpen.get() || isSystemOverlayCoveringScreen()) return
+
+        val detectedName = SupportedLanguages.findByCode(detection.languageCode).displayName
+        val targetName = SupportedLanguages.findTargetByCode(effectiveTarget).displayName
+
+        suggestController?.show(
+            packageName = pkg,
+            appName = appLabel,
+            detectedLanguageName = detectedName,
+            targetLanguageName = targetName,
+            topMarginPx = statusBarHeightPx,
+            onAccept = {
+                val repo = VeloTransApp.instance.prefsRepository
+                repo.setAppEnabled(pkg, true)
+                if (!repo.current.masterEnabled) {
+                    repo.setMasterEnabled(true)
+                }
+                requestFullRefresh(debounceMs = 0L)
+            },
+            onLater = {
+                sessionSnoozedSuggestPackages.add(pkg)
+            },
+            onNeverAskForApp = {
+                sessionSnoozedSuggestPackages.add(pkg)
+                VeloTransApp.instance.prefsRepository.dismissSuggestPackageForever(pkg)
+            }
+        )
     }
 
     private fun buildOverlayItems(
@@ -793,10 +1020,20 @@ class ScreenTranslateAccessibilityService : AccessibilityService() {
         for (node in nodes) {
             val res = translations[node.text] ?: continue
             val style = ScreenColorSampler.sampleStyle(node.bounds, isDarkTheme)
+            val isBottomFloatingCta = node.isSingleLine &&
+                node.alignment == Layout.Alignment.ALIGN_CENTER &&
+                node.text.length <= 20 &&
+                node.bounds.top >= (screenHeightPx - (240 * density).toInt())
+            val isPinned = !node.insideScrollable ||
+                node.text in stickyTexts ||
+                node.bounds.bottom <= (statusBarHeightPx + (96 * density).toInt()) ||
+                isBottomFloatingCta
             items.add(
                 OverlayTextItem(
                     id = node.id,
                     bounds = node.bounds,
+                    viewportClip = node.viewportClip,
+                    isPinned = isPinned,
                     originalText = node.text,
                     translatedText = res.translatedText,
                     backgroundColor = style.backgroundColor,
@@ -819,8 +1056,6 @@ class ScreenTranslateAccessibilityService : AccessibilityService() {
         withContext(Dispatchers.Main.immediate) {
             ensureOverlayAttachedSync()
             overlayView?.let { view ->
-                // Keep overlay view stably VISIBLE (transparent when empty) so toggling visibility
-                // never triggers HarmonyOS/OEM TYPE_WINDOW_STATE_CHANGED self-clear storms!
                 if (view.visibility != View.VISIBLE) {
                     view.visibility = View.VISIBLE
                 }
@@ -854,27 +1089,44 @@ class ScreenTranslateAccessibilityService : AccessibilityService() {
     }
 
     /**
-     * Surgical BFS Accessibility Tree extractor with:
-     * - Viewport clipping through WebView / RecyclerView / ScrollView containers (never bleeds onto URL/nav bars!)
-     * - Deep text-descendant check (never turns a whole video card `<a>` into a giant black rectangle!)
-     * - Overlap deduplication (smallest/innermost leaf text wins)
-     * - API 30+ exact `extraRenderingInfo.textSizeInPx` + CJK-weighted font estimation
+     * Surgical BFS Accessibility Tree extractor:
+     * - Preserves true unclipped `bounds` + `viewportClip` so partially entering/exiting cards
+     *   slide smoothly into/out of WebView edges with ZERO exposed original text!
+     * - Optionally collects up to 36 upcoming off-screen DOM / RecyclerView leaf texts for
+     *   Predictive Lookahead Pre-Translation!
      */
-    private fun extractWindowSnapshot(root: AccessibilityNodeInfo, pkg: String): ExtractionSnapshot {
+    private fun extractWindowSnapshot(
+        root: AccessibilityNodeInfo,
+        pkg: String,
+        collectLookahead: Boolean
+    ): ExtractionSnapshot {
         val rawNodes = ArrayList<ExtractedNode>(64)
+        val lookaheadTexts = ArrayList<String>(36)
+        val lookaheadSeen = HashSet<String>(48)
         val topBarTexts = ArrayList<String>(10)
         val viewIds = ArrayList<String>(24)
         var hasPassword = false
         var focusedDraft: ExtractedDraftNode? = null
 
+        // Force Android's AccessibilityInteractionClient to drop stale cached node rects!
+        runCatching { root.refresh() }
+
         val screenViewport = Rect(0, statusBarHeightPx, screenWidthPx, screenHeightPx)
         val topBarLimitY = (screenHeightPx * 0.18f).toInt()
-        val queue = ArrayDeque<TraversalItem>(128)
-        queue.addLast(TraversalItem(root, null, Rect(screenViewport)))
+        val queue = ArrayDeque<TraversalItem>(160)
+        queue.addLast(
+            TraversalItem(
+                node = root,
+                parentBounds = null,
+                clipRect = Rect(screenViewport),
+                insideScrollable = false,
+                insideWebView = false
+            )
+        )
 
         var visited = 0
         while (queue.isNotEmpty() && visited < MAX_NODES_PER_PASS) {
-            val (node, parentBounds, currentClip) = queue.removeFirst()
+            val (node, parentBounds, currentClip, inScrollable, inWebView) = queue.removeFirst()
             visited++
 
             if (node.isPassword) {
@@ -888,114 +1140,166 @@ class ScreenTranslateAccessibilityService : AccessibilityService() {
             val rect = Rect()
             node.getBoundsInScreen(rect)
             val className = node.className?.toString().orEmpty()
+            val isWebViewNode = className.contains("WebView", ignoreCase = true)
+            val isScrollContainer = isClippingContainer(node, className)
+            val childInWebView = inWebView || isWebViewNode
+            val childInScrollable = inScrollable || isScrollContainer
 
-            // Clip child viewport when entering a WebView or scrollable container so scrolled-off
-            // items behind browser URL bars or bottom toolbars are cleanly excluded!
-            val nextClip = if (isClippingContainer(node, className) && rect.width() > 40 && rect.height() > 40) {
+            val nextClip = if (isScrollContainer && rect.width() > 40 && rect.height() > 40) {
                 Rect(currentClip).apply { intersect(rect) }
             } else {
                 currentClip
             }
 
             val clipped = Rect(rect)
-            val insideViewport = clipped.intersect(currentClip) &&
+            val hasVisibleIntersection = clipped.intersect(currentClip) &&
                 clipped.width() >= (8 * density).toInt() &&
-                clipped.height() >= (8 * density).toInt()
-
-            // Require at least 80% of the text node's height to be visible inside viewport,
-            // AND drop partially clipped cards bleeding off the top/bottom edges of a WebView/ScrollView
-            val edgeClippedTop = rect.top < currentClip.top - (16 * density).toInt()
-            val edgeClippedBottom = rect.bottom > currentClip.bottom + (16 * density).toInt()
-            val mostlyVisible = insideViewport &&
-                !edgeClippedTop &&
-                !edgeClippedBottom &&
-                (rect.height() <= 0 || clipped.height().toFloat() / rect.height().toFloat() >= 0.80f)
+                clipped.height() >= (6 * density).toInt()
 
             val directText = node.text?.toString()?.trim()
             val isImageWidget = className.contains("ImageView", ignoreCase = true) ||
                 className.contains("ImageButton", ignoreCase = true) ||
-                className.contains("WebView", ignoreCase = true)
+                isWebViewNode
 
-            // STRICT RULE: Only use contentDescription on true leaf nodes (childCount == 0) that are
-            // text-proportioned (NOT huge media card wrappers!)
             val fallbackDesc = if (directText.isNullOrEmpty() &&
                 node.childCount == 0 &&
                 !isImageWidget &&
                 !node.isEditable &&
                 !node.isCheckable &&
-                mostlyVisible &&
-                clipped.height() <= (92 * density).toInt()
+                hasVisibleIntersection &&
+                rect.height() <= (96 * density).toInt()
             ) {
                 node.contentDescription?.toString()?.trim()?.takeIf { desc ->
                     desc.length >= 2 &&
-                        clipped.width() >= (36 * density).toInt() &&
-                        (clipped.height() <= (48 * density).toInt() || desc.length >= 8)
+                        rect.width() >= (36 * density).toInt() &&
+                        (rect.height() <= (48 * density).toInt() || desc.length >= 8)
                 }
             } else {
                 null
             }
 
             val rawText = directText?.takeIf { it.isNotEmpty() } ?: fallbackDesc
+            // Inside Chromium WebViews, off-screen nodes collapse to height==0 while newly scrolled-in
+            // nodes can lag on isVisibleToUser for ~200ms even with real visible bounds!
+            val effectiveVisible = node.isVisibleToUser || (inWebView && !directText.isNullOrEmpty() && rect.height() >= (10 * density).toInt())
 
-            if (mostlyVisible && !rawText.isNullOrEmpty()) {
-                if (clipped.top <= topBarLimitY && topBarTexts.size < 14) {
-                    topBarTexts.add(rawText)
-                }
-
-                if (node.isEditable) {
-                    if (node.isFocused && !node.isPassword && rawText.length >= 2) {
-                        focusedDraft = ExtractedDraftNode(text = rawText, bounds = Rect(clipped))
+            if (!rawText.isNullOrEmpty()) {
+                if (hasVisibleIntersection) {
+                    if (clipped.top <= topBarLimitY && topBarTexts.size < 14) {
+                        topBarTexts.add(rawText)
                     }
-                } else if (!node.isPassword &&
-                    node.isVisibleToUser &&
-                    !isOversizedContainerForText(rawText, clipped) &&
-                    !hasTextDescendant(node, maxDepth = 5)
-                ) {
-                    val (estFontPx, singleLine) = resolveFontMetrics(node, rawText, clipped)
-                    val isButtonOrTab = className.contains("Button", ignoreCase = true) ||
-                        className.contains("Tab", ignoreCase = true)
-                    val isNarrowCentered = singleLine &&
-                        rawText.length <= 16 &&
-                        parentBounds != null &&
-                        clipped.width() < (parentBounds.width() * 0.72f) &&
-                        abs(clipped.centerX() - parentBounds.centerX()) <= (14 * density)
-                    val isCentered = isButtonOrTab || isNarrowCentered
-                    val isHeadingOrBold = isButtonOrTab ||
-                        (clipped.top <= topBarLimitY && rawText.length <= 24) ||
-                        estFontPx >= 17.5f * density
 
-                    rawNodes.add(
-                        ExtractedNode(
-                            id = "${clipped.left}_${clipped.top}_${clipped.right}_${clipped.bottom}",
-                            text = rawText,
-                            bounds = Rect(clipped),
-                            estimatedFontPx = estFontPx,
-                            isSingleLine = singleLine,
-                            isBold = isHeadingOrBold,
-                            alignment = if (isCentered) Layout.Alignment.ALIGN_CENTER else Layout.Alignment.ALIGN_NORMAL
+                    if (node.isEditable) {
+                        if (node.isFocused && !node.isPassword && rawText.length >= 2) {
+                            focusedDraft = ExtractedDraftNode(text = rawText, bounds = Rect(clipped))
+                        }
+                    } else if (!node.isPassword &&
+                        effectiveVisible &&
+                        !isOversizedContainerForText(rawText, rect) &&
+                        !hasTextDescendant(node, maxDepth = 5)
+                    ) {
+                        val (estFontPx, singleLine) = resolveFontMetrics(node, rawText, rect)
+                        val isButtonOrTab = className.contains("Button", ignoreCase = true) ||
+                            className.contains("Tab", ignoreCase = true)
+                        val isNarrowCentered = singleLine &&
+                            rawText.length <= 16 &&
+                            parentBounds != null &&
+                            rect.width() < (parentBounds.width() * 0.72f) &&
+                            abs(rect.centerX() - parentBounds.centerX()) <= (14 * density)
+                        val isCentered = isButtonOrTab || isNarrowCentered
+                        val isHeadingOrBold = isButtonOrTab ||
+                            (rect.top <= topBarLimitY && rawText.length <= 24) ||
+                            estFontPx >= 17.5f * density
+
+                        rawNodes.add(
+                            ExtractedNode(
+                                id = "${rect.left}_${rect.top}_${rect.right}_${rect.bottom}",
+                                text = rawText,
+                                bounds = Rect(rect),
+                                viewportClip = Rect(currentClip),
+                                insideScrollable = inScrollable,
+                                estimatedFontPx = estFontPx,
+                                isSingleLine = singleLine,
+                                isBold = isHeadingOrBold,
+                                alignment = if (isCentered) Layout.Alignment.ALIGN_CENTER else Layout.Alignment.ALIGN_NORMAL
+                            )
                         )
-                    )
+                    }
+                } else if (collectLookahead &&
+                    lookaheadTexts.size < MAX_LOOKAHEAD_ITEMS &&
+                    !node.isPassword &&
+                    !node.isEditable &&
+                    !directText.isNullOrEmpty() &&
+                    node.childCount == 0
+                ) {
+                    if (lookaheadSeen.add(directText)) {
+                        lookaheadTexts.add(directText)
+                    }
                 }
             }
 
             val childCount = node.childCount
             for (i in 0 until childCount) {
                 val child = node.getChild(i) ?: continue
-                queue.addLast(TraversalItem(child, rect, nextClip))
+                queue.addLast(TraversalItem(child, rect, nextClip, childInScrollable, childInWebView))
             }
         }
 
-        // Deduplicate overlapping nodes: smallest (innermost leaf) always wins, dropping container wrappers!
         val deduplicated = deduplicateOverlappingNodes(rawNodes)
 
         return ExtractionSnapshot(
             packageName = pkg,
             textNodes = deduplicated,
+            lookaheadTexts = lookaheadTexts,
             topBarTexts = topBarTexts,
             viewIds = viewIds,
             hasPasswordField = hasPassword,
             focusedEditableDraft = focusedDraft
         )
+    }
+
+    private fun isSnapshotStaleComparedToLastAnchor(nodes: List<ExtractedNode>): Boolean {
+        if (lastAnchoredYByText.isEmpty()) return false
+        var matchedScrollable = 0
+        var movedScrollable = 0
+        for (n in nodes) {
+            if (!n.insideScrollable || n.text in stickyTexts) continue
+            val prevY = lastAnchoredYByText[n.text] ?: continue
+            matchedScrollable++
+            if (abs(n.bounds.top - prevY) > 10) {
+                movedScrollable++
+            }
+        }
+        return matchedScrollable >= 2 && movedScrollable == 0
+    }
+
+    private fun updateStickyDetectionAndAnchors(nodes: List<ExtractedNode>) {
+        if (lastAnchoredYByText.isNotEmpty()) {
+            var movedCount = 0
+            val unmovedCandidates = ArrayList<String>()
+            for (n in nodes) {
+                if (!n.insideScrollable) continue
+                val prevY = lastAnchoredYByText[n.text] ?: continue
+                val diff = abs(n.bounds.top - prevY)
+                if (diff > 28) {
+                    movedCount++
+                    stickyTexts.remove(n.text)
+                } else if (diff <= 4) {
+                    unmovedCandidates.add(n.text)
+                }
+            }
+            // If >= 2 feed items moved significantly while another item stayed frozen at the exact pixel,
+            // it's a CSS position:fixed / sticky element (header, tab bar, or floating CTA pill)!
+            if (movedCount >= 2) {
+                for (fixedText in unmovedCandidates) {
+                    stickyTexts.add(fixedText)
+                }
+            }
+        }
+        lastAnchoredYByText.clear()
+        for (n in nodes) {
+            lastAnchoredYByText[n.text] = n.bounds.top
+        }
     }
 
     private fun isClippingContainer(node: AccessibilityNodeInfo, className: String): Boolean {
@@ -1007,10 +1311,6 @@ class ScreenTranslateAccessibilityService : AccessibilityService() {
             className.contains("ViewPager", ignoreCase = true)
     }
 
-    /**
-     * Deeply checks whether any descendant node up to [maxDepth] levels down holds visible text.
-     * Prevents parent HTML `<a>` / card containers from drawing giant boxes over thumbnails!
-     */
     private fun hasTextDescendant(node: AccessibilityNodeInfo, maxDepth: Int): Boolean {
         if (maxDepth <= 0) return false
         val count = node.childCount
@@ -1023,15 +1323,10 @@ class ScreenTranslateAccessibilityService : AccessibilityService() {
         return false
     }
 
-    /**
-     * Rejects huge media-card wrappers whose pixel area is wildly too tall for a short label
-     * (e.g. a 180dp-tall video card containing thumbnail + 1 short line of text).
-     */
     private fun isOversizedContainerForText(text: String, bounds: Rect): Boolean {
         val heightDp = bounds.height() / density
         val widthDp = max(1f, bounds.width() / density)
         val emLen = computeWeightedEmLength(text)
-        // Expected max lines at comfortable 16dp text size
         val expectedLinesAt16dp = max(1f, ceil(emLen / max(3f, widthDp / 16f)))
         val maxReasonableHeightDp = expectedLinesAt16dp * 34f + 26f
         return heightDp > max(120f, maxReasonableHeightDp)
@@ -1056,16 +1351,9 @@ class ScreenTranslateAccessibilityService : AccessibilityService() {
                 accepted.add(candidate)
             }
         }
-        // Return in descending area order so smaller floating pills (e.g. "Mở trong ứng dụng")
-        // ALWAYS render cleanly on top if any subtle edge touches
         return accepted.sortedByDescending { it.bounds.width().toLong() * it.bounds.height().toLong() }
     }
 
-    /**
-     * Synchronizes font size 1:1 with original text:
-     * 1. On Android 11+ (API 30+), reads native `node.extraRenderingInfo?.textSizeInPx` directly when available.
-     * 2. For WebViews/Compose, uses CJK-weighted character width & realistic Android typography bounds.
-     */
     private fun resolveFontMetrics(
         node: AccessibilityNodeInfo,
         text: String,
@@ -1077,7 +1365,6 @@ class ScreenTranslateAccessibilityService : AccessibilityService() {
         val wDp = max(1f, w / density)
         val explicitLines = text.count { it == '\n' } + 1
 
-        // 1. Exact native text size from Android 11+ AccessibilityNodeInfo.ExtraRenderingInfo!
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             val exactPx = runCatching { node.extraRenderingInfo?.textSizeInPx ?: -1f }.getOrDefault(-1f)
             if (exactPx > 4f) {
@@ -1087,7 +1374,6 @@ class ScreenTranslateAccessibilityService : AccessibilityService() {
             }
         }
 
-        // 2. CJK-aware line count estimation for WebView / Compose / Flutter
         val emLen = computeWeightedEmLength(text)
         val estLinesAt14dp = max(explicitLines.toFloat(), ceil(emLen / max(3f, wDp / 13.8f)))
         val isSingleLine = explicitLines == 1 && (hDp <= 28f || (hDp <= 38f && estLinesAt14dp <= 1.15f))
@@ -1254,7 +1540,8 @@ class ScreenTranslateAccessibilityService : AccessibilityService() {
     companion object {
         private const val TAG = "VeloTransService"
         private const val SYSTEM_UI_PACKAGE = "com.android.systemui"
-        private const val MAX_NODES_PER_PASS = 1500
+        private const val MAX_NODES_PER_PASS = 1600
+        private const val MAX_LOOKAHEAD_ITEMS = 36
 
         @Volatile
         var instance: ScreenTranslateAccessibilityService? = null

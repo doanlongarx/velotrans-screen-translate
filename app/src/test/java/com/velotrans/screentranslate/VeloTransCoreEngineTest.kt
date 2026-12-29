@@ -392,4 +392,26 @@ class VeloTransCoreEngineTest {
         // Next cycle start (5000ms..5800ms): cleanly back at 0 pause
         assertEquals(0f, MarqueeAnimator.computeOffset(5500L, cyclePx, speed, pause), 0.01f)
     }
+
+    @Test
+    fun excludedLanguages_combinesUserExcludedAndEffectiveTargetCleanly() {
+        val settings = GlobalSettings(
+            targetLanguage = "vi",
+            excludedLanguages = setOf("en", "zh-CN", "fr"),
+            autoSuggestForeignApps = true
+        )
+        val effGlobal = settings.getEffectiveExcludedLanguages(null)
+        assertTrue("vi" in effGlobal)
+        assertTrue("en" in effGlobal)
+        assertTrue("zh" in effGlobal)
+        assertTrue("fr" in effGlobal)
+        assertFalse("ja" in effGlobal)
+        assertFalse("ko" in effGlobal)
+
+        val engineExcluded = TranslationEngine.buildEffectiveExcludedSet(setOf("en", "zh-TW"), "vi")
+        assertTrue("vi" in engineExcluded)
+        assertTrue("en" in engineExcluded)
+        assertTrue("zh-TW" in engineExcluded)
+        assertFalse("ru" in engineExcluded)
+    }
 }

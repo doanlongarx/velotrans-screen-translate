@@ -20,6 +20,9 @@ data class GlobalSettings(
     val masterEnabled: Boolean = true,
     val sourceLanguage: String = SupportedLanguages.AUTO_CODE,
     val targetLanguage: String = SupportedLanguages.detectDeviceLanguageCode(),
+    val excludedLanguages: Set<String> = emptySet(),
+    val autoSuggestForeignApps: Boolean = true,
+    val dismissedSuggestPackages: Set<String> = emptySet(),
     val bidirectionalEnabled: Boolean = false,
     val autoBidirectionalForMessaging: Boolean = true,
     val preserveTechnicalTerms: Boolean = true,
@@ -30,6 +33,20 @@ data class GlobalSettings(
     val userBlockedPackages: Set<String> = emptySet(),
     val appConfigs: Map<String, AppTranslationConfig> = emptyMap()
 ) {
+    /**
+     * Effective set of languages that never need translation:
+     * user's explicit excluded languages + effective target language.
+     */
+    fun getEffectiveExcludedLanguages(packageName: String?): Set<String> {
+        val target = SupportedLanguages.normalizeCode(getEffectiveTargetLang(packageName))
+        val out = HashSet<String>(excludedLanguages.size + 1)
+        out.add(target)
+        for (code in excludedLanguages) {
+            out.add(SupportedLanguages.normalizeCode(code))
+        }
+        return out
+    }
+
     fun getEffectiveSourceLang(packageName: String?): String {
         if (packageName.isNullOrBlank()) return sourceLanguage
         return appConfigs[packageName]?.sourceLanguage ?: sourceLanguage

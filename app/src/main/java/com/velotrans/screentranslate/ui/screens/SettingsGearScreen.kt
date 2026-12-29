@@ -24,6 +24,8 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowLeft
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.automirrored.rounded.Chat
+import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.Block
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CloudDownload
 import androidx.compose.material.icons.rounded.ColorLens
@@ -95,6 +97,10 @@ fun SettingsGearScreen(
     onToggleMaster: (Boolean) -> Unit,
     onSelectSourceLang: (String) -> Unit,
     onSelectTargetLang: (String) -> Unit,
+    onAddExcludedLang: (String) -> Unit,
+    onRemoveExcludedLang: (String) -> Unit,
+    onToggleAutoSuggestForeign: (Boolean) -> Unit,
+    onResetDismissedSuggestApps: () -> Unit,
     onToggleBidirectional: (Boolean) -> Unit,
     onToggleAutoBidiMessaging: (Boolean) -> Unit,
     onTogglePreserveTech: (Boolean) -> Unit,
@@ -117,6 +123,7 @@ fun SettingsGearScreen(
     var showOverflowMenu by remember { mutableStateOf(false) }
     var showSourcePicker by remember { mutableStateOf(false) }
     var showTargetPicker by remember { mutableStateOf(false) }
+    var showExcludeLangPicker by remember { mutableStateOf(false) }
     var newTermInput by remember { mutableStateOf("") }
     var modelSearchQuery by remember { mutableStateOf("") }
 
@@ -384,6 +391,183 @@ fun SettingsGearScreen(
                         .verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
+                    // 0. Excluded Languages ("Ngôn ngữ loại trừ không cần dịch") + Auto-Suggest Foreign Apps
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(24.dp))
+                            .background(VeloColors.CardLight)
+                            .padding(16.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Row(
+                                modifier = Modifier.weight(1f),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Block,
+                                    contentDescription = null,
+                                    tint = VeloColors.AccentOrange,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                                Spacer(modifier = Modifier.width(10.dp))
+                                Column {
+                                    Text(
+                                        text = "Ngôn ngữ loại trừ (Không dịch)",
+                                        fontSize = 14.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = VeloColors.TextPrimary
+                                    )
+                                    Text(
+                                        text = "Bỏ qua không dịch và không gợi ý dịch trên các ngôn ngữ bạn đã biết",
+                                        fontSize = 11.5.sp,
+                                        color = VeloColors.TextSecondary
+                                    )
+                                }
+                            }
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Box(
+                                modifier = Modifier
+                                    .clip(CircleShape)
+                                    .background(VeloColors.Charcoal)
+                                    .clickable { showExcludeLangPicker = true }
+                                    .padding(horizontal = 12.dp, vertical = 7.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(3.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Add,
+                                        contentDescription = "Thêm ngôn ngữ loại trừ",
+                                        tint = Color.White,
+                                        modifier = Modifier.size(14.dp)
+                                    )
+                                    Text(
+                                        text = "Thêm",
+                                        color = Color.White,
+                                        fontSize = 11.5.sp,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
+                            }
+                        }
+
+                        Spacer(modifier = Modifier.height(10.dp))
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            // Output language is always implicitly excluded
+                            Row(
+                                modifier = Modifier
+                                    .clip(CircleShape)
+                                    .background(VeloColors.Charcoal)
+                                    .padding(horizontal = 11.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp)
+                            ) {
+                                Text(
+                                    text = "${targetOpt.displayName} (Đầu ra)",
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = Color.White
+                                )
+                            }
+
+                            settings.excludedLanguages
+                                .filter { it != settings.targetLanguage }
+                                .sorted()
+                                .forEach { code ->
+                                    val opt = SupportedLanguages.findByCode(code)
+                                    Row(
+                                        modifier = Modifier
+                                            .clip(CircleShape)
+                                            .background(Color.White)
+                                            .padding(horizontal = 11.dp, vertical = 6.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                    ) {
+                                        Text(
+                                            text = "${opt.displayName} (${opt.shortCode})",
+                                            fontSize = 11.5.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = VeloColors.TextPrimary
+                                        )
+                                        Icon(
+                                            imageVector = Icons.Rounded.Close,
+                                            contentDescription = "Bỏ loại trừ",
+                                            tint = VeloColors.TextSecondary,
+                                            modifier = Modifier
+                                                .size(14.dp)
+                                                .clickable { onRemoveExcludedLang(code) }
+                                        )
+                                    }
+                                }
+                        }
+                    }
+
+                    // 0b. Auto-Suggest when opening any app using a non-excluded foreign language
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(24.dp))
+                            .background(VeloColors.CardLight)
+                            .padding(16.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Row(
+                                modifier = Modifier.weight(1f),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.AutoAwesome,
+                                    contentDescription = null,
+                                    tint = VeloColors.AccentOrange,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                                Spacer(modifier = Modifier.width(10.dp))
+                                Column {
+                                    Text(
+                                        text = "Tự gợi ý dịch khi mở App ngoại ngữ",
+                                        fontSize = 14.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = VeloColors.TextPrimary
+                                    )
+                                    Text(
+                                        text = "Tự hỏi có muốn dịch không khi mở app dùng ngôn ngữ ngoài danh sách loại trừ",
+                                        fontSize = 11.5.sp,
+                                        color = VeloColors.TextSecondary
+                                    )
+                                }
+                            }
+                            Spacer(modifier = Modifier.width(8.dp))
+                            CompactSmartToggle(
+                                checked = settings.autoSuggestForeignApps,
+                                onCheckedChange = onToggleAutoSuggestForeign
+                            )
+                        }
+                        if (settings.dismissedSuggestPackages.isNotEmpty()) {
+                            Spacer(modifier = Modifier.height(8.dp))
+                            Text(
+                                text = "Đặt lại ${settings.dismissedSuggestPackages.size} ứng dụng đã chọn 'Không hỏi lại'",
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = VeloColors.AccentOrange,
+                                modifier = Modifier.clickable { onResetDismissedSuggestApps() }
+                            )
+                        }
+                    }
+
                     // 1. Keep Technical Terms + Custom Whitelist
                     Column(
                         modifier = Modifier
@@ -866,6 +1050,17 @@ fun SettingsGearScreen(
             selectedCode = settings.targetLanguage,
             onSelectCode = { code -> if (code != null) onSelectTargetLang(code) },
             onDismiss = { showTargetPicker = false }
+        )
+    }
+
+    if (showExcludeLangPicker) {
+        LanguagePickerBottomSheet(
+            title = "Thêm ngôn ngữ loại trừ",
+            subtitle = "Chọn ngôn ngữ bạn không cần dịch (sẽ giữ nguyên và không hiện gợi ý)",
+            options = SupportedLanguages.TARGET_LANGUAGES,
+            selectedCode = null,
+            onSelectCode = { code -> if (code != null) onAddExcludedLang(code) },
+            onDismiss = { showExcludeLangPicker = false }
         )
     }
 }

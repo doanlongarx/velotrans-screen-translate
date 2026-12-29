@@ -156,6 +156,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         ScreenTranslateAccessibilityService.instance?.triggerImmediateRefresh()
     }
 
+    fun addExcludedLanguage(code: String) {
+        repo.addExcludedLanguage(code)
+        engine.clearCache()
+        ScreenTranslateAccessibilityService.instance?.triggerImmediateRefresh()
+    }
+
+    fun removeExcludedLanguage(code: String) {
+        repo.removeExcludedLanguage(code)
+        engine.clearCache()
+        ScreenTranslateAccessibilityService.instance?.triggerImmediateRefresh()
+    }
+
+    fun setAutoSuggestForeignApps(enabled: Boolean) {
+        repo.setAutoSuggestForeignApps(enabled)
+    }
+
+    fun clearDismissedSuggestPackages() {
+        repo.clearDismissedSuggestPackages()
+    }
+
     fun setBidirectionalEnabled(enabled: Boolean) {
         repo.setBidirectionalEnabled(enabled)
         TranslationRuntimeBus.clearSessionBidirectionalOverride(runtime.value.activePackage)
