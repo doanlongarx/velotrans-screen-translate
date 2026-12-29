@@ -299,17 +299,35 @@ class VeloTransCoreEngineTest {
     }
 
     @Test
-    fun googleOnlineTranslator_parsesGtxJsonAndPacksBatchesCleanly() {
+    fun googleOnlineTranslator_parsesClients5AndGtxResponsesAndPacksBatchesCleanly() {
+        // Test clients5 auto-detect multi-q array response
+        val clients5AutoJson = """[["Im lặng","ru"],["Thất bại y tế","zh-CN"],["Xin chào","en"]]"""
+        val autoParsed = GoogleOnlineTranslator.parseClients5Response(clients5AutoJson, explicitSourceLang = null)
+        assertEquals(3, autoParsed.size)
+        assertEquals("Im lặng", autoParsed[0]?.translatedText)
+        assertEquals("ru", autoParsed[0]?.detectedSourceLang)
+        assertEquals("Thất bại y tế", autoParsed[1]?.translatedText)
+        assertEquals("zh", autoParsed[1]?.detectedSourceLang)
+
+        // Test clients5 explicit source string array response
+        val clients5ExplicitJson = """["Thất bại y tế","Chương phụ: Lucius"]"""
+        val explicitParsed = GoogleOnlineTranslator.parseClients5Response(clients5ExplicitJson, explicitSourceLang = "zh-CN")
+        assertEquals(2, explicitParsed.size)
+        assertEquals("Chương phụ: Lucius", explicitParsed[1]?.translatedText)
+        assertEquals("zh", explicitParsed[1]?.detectedSourceLang)
+
+        // Test fallback gtx response
         val sampleJson = """[[["Xin chào thế giới","Hello world",null,null,10],[" Hôm nay thật đẹp"," Today is nice",null,null,10]],null,"en"]"""
         val parsed = GoogleOnlineTranslator.parseGtxResponse(sampleJson)
         assertEquals("Xin chào thế giới Hôm nay thật đẹp", parsed?.translatedText)
         assertEquals("en", parsed?.detectedSourceLang)
 
-        val batches = GoogleOnlineTranslator.packBatches((1..23).map { "Item $it" })
+        // Test batch packing (24 items per single POST)
+        val batches = GoogleOnlineTranslator.packBatches((1..50).map { "Item $it" })
         assertEquals(3, batches.size)
-        assertEquals(10, batches[0].size)
-        assertEquals(10, batches[1].size)
-        assertEquals(3, batches[2].size)
+        assertEquals(24, batches[0].size)
+        assertEquals(24, batches[1].size)
+        assertEquals(2, batches[2].size)
     }
 
     @Test

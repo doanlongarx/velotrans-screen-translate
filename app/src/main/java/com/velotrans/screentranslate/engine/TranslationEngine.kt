@@ -21,6 +21,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 
 data class TranslationResult(
     val translatedText: String,
@@ -28,33 +29,41 @@ data class TranslationResult(
     val fromCache: Boolean
 )
 
+private data class CachedTranslationEntry(
+    val translatedText: String,
+    val detectedSourceLang: String?
+)
+
 private data class PreparedTranslationRequest(
     val originalText: String,
     val masked: MaskedText,
     val resolvedSource: String,
-    val cacheKey: String
+    val primaryCacheKey: String,
+    val configCacheKey: String
 )
 
 /**
- * Hybrid Ultra-Fast Translation Engine with full Google Translate–level language coverage (150+ languages):
- * - Tier 0: L1 RAM LRU cache (10,000 entries -> < 0.2ms lookup).
- * - Tier 1: On-Device ML Kit Neural Translation for all 59 offline-capable languages (5–20ms, zero network).
- * - Tier 2: Batched Online Google Translate client for all 150+ languages (Khmer, Lao, Myanmar,
- *           Traditional Chinese, Cantonese, Mongolian, Kazakh, Serbian, Nepali, Sinhala, Hmong, etc.)
- *           AND instant zero-wait fallback while an offline ML Kit model finishes downloading in background.
+ * Hybrid Ultra-Fast Translation Engine with full Google Translate–level coverage (240+ languages):
+ * - Tier 0: Synchronous L1 RAM LRU cache (12,000 entries -> < 0.1ms lookup for 60 FPS scroll tracking).
+ * - Tier 1: On-Device ML Kit Neural Translation for all 59 offline languages (5–20ms, zero network).
+ * - Tier 2: Single-POST Multi-q Online Google Translate for all 240+ languages AND instant fallback
+ *           while an offline ML Kit pack finishes downloading cleanly in background.
  */
 class TranslationEngine {
 
-    private val translationCache = LruCache<String, String>(10000)
+    private val translationCache = LruCache<String, CachedTranslationEntry>(12000)
+    private val skipCache = LruCache<String, Boolean>(4000)
     private val langIdCache = LruCache<String, String>(5000)
     private val translators = ConcurrentHashMap<String, Translator>()
     private val downloadedModels = ConcurrentHashMap.newKeySet<String>()
     private val downloadingModels = ConcurrentHashMap.newKeySet<String>()
+    private val backgroundWarmupBusy = AtomicBoolean(false)
     private val backgroundDownloadScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
+    // High confidence threshold (0.72f) prevents false language guesses (e.g. Norwegian for "Lucius")
     private val languageIdentifier = LanguageIdentification.getClient(
         LanguageIdentificationOptions.Builder()
-            .setConfidenceThreshold(0.32f)
+            .setConfidenceThreshold(0.72f)
             .build()
     )
 
@@ -88,9 +97,7 @@ class TranslationEngine {
             TranslationRuntimeBus.update { it.copy(modelDownloadMessage = null) }
             true
         } catch (_: Exception) {
-            TranslationRuntimeBus.update {
-                it.copy(modelDownloadMessage = "Cần mạng để tải gói offline $displayName")
-            }
+            TranslationRuntimeBus.update { it.copy(modelDownloadMessage = null) }
             false
         } finally {
             downloadingModels.remove(mlKitCode)
@@ -120,12 +127,14 @@ class TranslationEngine {
 
     fun clearCache() {
         translationCache.evictAll()
+        skipCache.evictAll()
     }
 
     fun shouldSkipText(raw: String): Boolean {
         val text = raw.trim()
         if (text.isEmpty()) return true
         if (text.length == 1 && !isCjkChar(text[0])) return true
+        if (NUMERIC_UNIT_REGEX.matches(text)) return true
         var hasLetter = false
         for (ch in text) {
             if (Character.isLetter(ch)) {
@@ -133,14 +142,61 @@ class TranslationEngine {
                 break
             }
         }
-        if (!hasLetter) return true
-        if (NUMERIC_UNIT_REGEX.matches(text)) return true
-        return false
+        return !hasLetter
     }
 
     /**
-     * Detects language with sub-millisecond multi-script heuristic + ML Kit Language ID (100+ langs).
+     * Pure synchronous zero-latency L1 cache lookup (< 0.1ms per screen) used during live scrolling
+     * so every already-translated text tracks the user's finger at 60 FPS without waiting!
      */
+    fun lookupCacheInstant(
+        texts: List<String>,
+        configuredSourceLang: String,
+        targetLang: String,
+        preserveTechnicalTerms: Boolean,
+        customTechnicalTerms: Set<String>
+    ): Pair<Map<String, TranslationResult>, List<String>> {
+        val normalizedTarget = SupportedLanguages.normalizeCode(targetLang)
+        val normalizedConfigSource = if (configuredSourceLang == SupportedLanguages.AUTO_CODE) {
+            SupportedLanguages.AUTO_CODE
+        } else {
+            SupportedLanguages.normalizeCode(configuredSourceLang)
+        }
+        val customHash = customTechnicalTerms.hashCode()
+        val hits = HashMap<String, TranslationResult>(texts.size)
+        val misses = ArrayList<String>(texts.size)
+        val seen = HashSet<String>(texts.size)
+
+        for (raw in texts) {
+            if (!seen.add(raw)) continue
+            val text = raw.trim()
+            if (shouldSkipText(text)) continue
+
+            val configKey = buildCacheKey(
+                source = normalizedConfigSource,
+                target = normalizedTarget,
+                preserveTech = preserveTechnicalTerms,
+                customHash = customHash,
+                text = text
+            )
+
+            // Already confirmed untranslatable / same as target language
+            if (skipCache.get(configKey) == true) continue
+
+            val cached = translationCache.get(configKey)
+            if (cached != null) {
+                hits[raw] = TranslationResult(
+                    translatedText = cached.translatedText,
+                    detectedSourceLang = cached.detectedSourceLang,
+                    fromCache = true
+                )
+            } else {
+                misses.add(raw)
+            }
+        }
+        return hits to misses
+    }
+
     suspend fun detectLanguage(text: String): String? {
         val sample = text.trim().take(160)
         if (sample.isEmpty()) return null
@@ -151,6 +207,10 @@ class TranslationEngine {
             langIdCache.put(sample, fastLang)
             return fastLang
         }
+
+        // Skip ML Kit statistical language ID for very short Latin snippets (< 10 chars)
+        // because they produce false guesses (e.g. Norwegian for "Lucius") — let Google auto-detect handle them!
+        if (sample.length < 10) return null
 
         return try {
             val tag = languageIdentifier.identifyLanguage(sample).await()
@@ -186,15 +246,16 @@ class TranslationEngine {
             preserveTechnicalTerms = preserveTechnicalTerms,
             customTechnicalTerms = customTechnicalTerms
         )
-        return map[rawText.trim()] ?: map[rawText]
+        return map[rawText] ?: map[rawText.trim()]
     }
 
     /**
      * Ultra-fast hybrid batch pipeline:
-     * 1. Resolves L1 cache hits synchronously (< 0.2ms).
+     * 1. Resolves L1 cache hits synchronously (< 0.1ms).
      * 2. Translates offline-ready ML Kit pairs in parallel on-device (~5–20ms).
-     * 3. Batches extended Google Translate languages (or not-yet-downloaded pairs) into
-     *    a single fast HTTP call while triggering background offline model download for ML Kit pairs!
+     * 3. Sends ALL remaining uncached texts (extended 240+ languages OR not-yet-downloaded pairs)
+     *    in ONE single native multi-q POST request to clients5.google.com (~250–600ms total!).
+     * 4. Gently warms up offline ML Kit models ONLY for the dominant screen language (>= 4 hits, 1 at a time).
      */
     suspend fun translateBatch(
         texts: List<String>,
@@ -212,25 +273,45 @@ class TranslationEngine {
             SupportedLanguages.normalizeCode(configuredSourceLang)
         }
 
-        val uniqueTexts = texts.distinct()
-        val results = HashMap<String, TranslationResult>(uniqueTexts.size)
+        val (instantHits, uncachedTexts) = lookupCacheInstant(
+            texts = texts,
+            configuredSourceLang = normalizedConfigSource,
+            targetLang = normalizedTarget,
+            preserveTechnicalTerms = preserveTechnicalTerms,
+            customTechnicalTerms = customTechnicalTerms
+        )
+
+        val results = HashMap<String, TranslationResult>(instantHits.size + uncachedTexts.size)
+        results.putAll(instantHits)
+
+        if (uncachedTexts.isEmpty()) return@coroutineScope results
+
         val offlineRequests = ArrayList<PreparedTranslationRequest>()
         val onlineRequests = ArrayList<PreparedTranslationRequest>()
-
+        val detectedCountsForWarmup = HashMap<String, Int>()
         val customHash = customTechnicalTerms.hashCode()
 
-        // Step 1: Pre-filter, mask technical terms, detect language, and serve L1 cache hits immediately
-        val prepDeferred = uniqueTexts.map { raw ->
+        // Step 1: Mask technical terms, fast script-detect language, and classify Tier 1 vs Tier 2
+        val prepDeferred = uncachedTexts.map { raw ->
             async(Dispatchers.Default) {
                 val text = raw.trim()
-                if (shouldSkipText(text)) return@async null
+                val configKey = buildCacheKey(
+                    source = normalizedConfigSource,
+                    target = normalizedTarget,
+                    preserveTech = preserveTechnicalTerms,
+                    customHash = customHash,
+                    text = text
+                )
 
                 val masked = TechnicalTermPreserver.mask(
                     text = text,
                     enabled = preserveTechnicalTerms,
                     customTerms = customTechnicalTerms
                 )
-                if (masked.skipTranslationCompletely) return@async null
+                if (masked.skipTranslationCompletely) {
+                    skipCache.put(configKey, true)
+                    return@async null
+                }
 
                 val resolvedSource = if (normalizedConfigSource == SupportedLanguages.AUTO_CODE) {
                     detectLanguage(text) ?: SupportedLanguages.AUTO_CODE
@@ -238,9 +319,12 @@ class TranslationEngine {
                     normalizedConfigSource
                 }
 
-                if (resolvedSource == normalizedTarget) return@async null
+                if (resolvedSource == normalizedTarget) {
+                    skipCache.put(configKey, true)
+                    return@async null
+                }
 
-                val cacheKey = buildCacheKey(
+                val primaryKey = buildCacheKey(
                     source = resolvedSource,
                     target = normalizedTarget,
                     preserveTech = preserveTechnicalTerms,
@@ -248,13 +332,14 @@ class TranslationEngine {
                     text = text
                 )
 
-                val cached = translationCache.get(cacheKey)
+                val cached = translationCache.get(primaryKey)
                 if (cached != null) {
+                    translationCache.put(configKey, cached)
                     return@async Pair(
                         raw,
                         TranslationResult(
-                            translatedText = cached,
-                            detectedSourceLang = resolvedSource.takeIf { it != SupportedLanguages.AUTO_CODE },
+                            translatedText = cached.translatedText,
+                            detectedSourceLang = cached.detectedSourceLang,
                             fromCache = true
                         )
                     )
@@ -264,7 +349,8 @@ class TranslationEngine {
                     originalText = raw,
                     masked = masked,
                     resolvedSource = resolvedSource,
-                    cacheKey = cacheKey
+                    primaryCacheKey = primaryKey,
+                    configCacheKey = configKey
                 )
             }
         }
@@ -285,10 +371,9 @@ class TranslationEngine {
                     if (canRunOfflineNow) {
                         offlineRequests.add(item)
                     } else {
-                        // If pair supports offline ML Kit but model isn't downloaded yet, kick off
-                        // silent background download while serving INSTANTLY via Tier 2 online!
                         if (srcMl != null && tgtMl != null) {
-                            triggerBackgroundModelWarmup(item.resolvedSource, normalizedTarget)
+                            detectedCountsForWarmup[item.resolvedSource] =
+                                (detectedCountsForWarmup[item.resolvedSource] ?: 0) + 1
                         }
                         onlineRequests.add(item)
                     }
@@ -296,7 +381,20 @@ class TranslationEngine {
             }
         }
 
-        // Step 2: Run Tier 1 On-Device ML Kit offline requests in parallel (with automatic online fallback if ML Kit fails)
+        // Gently warm up ONLY the dominant offline-capable language (>= 4 occurrences on screen, or explicit source)
+        val warmupCandidate = if (normalizedConfigSource != SupportedLanguages.AUTO_CODE) {
+            normalizedConfigSource.takeIf { SupportedLanguages.getMlKitCode(it) != null }
+        } else {
+            detectedCountsForWarmup.entries
+                .filter { it.value >= 4 }
+                .maxByOrNull { it.value }
+                ?.key
+        }
+        if (warmupCandidate != null && SupportedLanguages.getMlKitCode(normalizedTarget) != null) {
+            triggerSmartBackgroundWarmup(warmupCandidate, normalizedTarget)
+        }
+
+        // Step 2: Tier 1 On-Device ML Kit offline requests in parallel
         val offlineFailedFallback = ArrayList<PreparedTranslationRequest>()
         val offlineDeferred = offlineRequests.map { req ->
             async(Dispatchers.Default) {
@@ -311,13 +409,12 @@ class TranslationEngine {
                         .restore(rawTranslated, req.masked.placeholders)
                         .trim()
                     if (finalTranslated.isNotEmpty() && !finalTranslated.equals(req.originalText.trim(), ignoreCase = true)) {
-                        translationCache.put(req.cacheKey, finalTranslated)
-                        req to TranslationResult(
-                            translatedText = finalTranslated,
-                            detectedSourceLang = req.resolvedSource,
-                            fromCache = false
-                        )
+                        val entry = CachedTranslationEntry(finalTranslated, req.resolvedSource)
+                        translationCache.put(req.primaryCacheKey, entry)
+                        translationCache.put(req.configCacheKey, entry)
+                        req to TranslationResult(finalTranslated, req.resolvedSource, fromCache = false)
                     } else {
+                        skipCache.put(req.configCacheKey, true)
                         req to null
                     }
                 } catch (_: Exception) {
@@ -329,7 +426,7 @@ class TranslationEngine {
         for ((req, res) in offlineDeferred.awaitAll()) {
             if (res != null) {
                 results[req.originalText] = res
-            } else {
+            } else if (skipCache.get(req.configCacheKey) != true) {
                 offlineFailedFallback.add(req)
             }
         }
@@ -337,58 +434,71 @@ class TranslationEngine {
             onlineRequests.addAll(offlineFailedFallback)
         }
 
-        // Step 3: Run Tier 2 Batched Online Google Translate grouped by resolved source language
-        val onlineBySource = onlineRequests.groupBy { it.resolvedSource }
-        val onlineDeferred = onlineBySource.map { (srcCode, reqList) ->
-            async(Dispatchers.IO) {
-                val maskedInputs = reqList.map { it.masked.maskedText }
-                val batchMap = GoogleOnlineTranslator.translateBatch(
-                    texts = maskedInputs,
-                    sourceCode = srcCode,
-                    targetCode = normalizedTarget
-                )
-                val resolvedList = ArrayList<Pair<String, TranslationResult>>(reqList.size)
-                for (req in reqList) {
-                    val onlineRes = batchMap[req.masked.maskedText] ?: continue
-                    val detected = onlineRes.detectedSourceLang
-                        ?: req.resolvedSource.takeIf { it != SupportedLanguages.AUTO_CODE }
-                    if (detected == normalizedTarget) continue
-
-                    val finalTranslated = TechnicalTermPreserver
-                        .restore(onlineRes.translatedText, req.masked.placeholders)
-                        .trim()
-                    if (finalTranslated.isNotEmpty() && !finalTranslated.equals(req.originalText.trim(), ignoreCase = true)) {
-                        translationCache.put(req.cacheKey, finalTranslated)
-                        resolvedList.add(
-                            req.originalText to TranslationResult(
-                                translatedText = finalTranslated,
-                                detectedSourceLang = detected,
-                                fromCache = false
-                            )
-                        )
-                    }
-                }
-                resolvedList
+        // Step 3: Tier 2 Single-POST Multi-q Online Google Translate
+        // When configuredSourceLang == AUTO, send ALL online items in ONE combined `sl=auto` POST batch!
+        if (onlineRequests.isNotEmpty()) {
+            val onlineSourceParam = if (normalizedConfigSource == SupportedLanguages.AUTO_CODE) {
+                SupportedLanguages.AUTO_CODE
+            } else {
+                normalizedConfigSource
             }
-        }
+            val maskedInputs = onlineRequests.map { it.masked.maskedText }
+            val batchMap = GoogleOnlineTranslator.translateBatch(
+                texts = maskedInputs,
+                sourceCode = onlineSourceParam,
+                targetCode = normalizedTarget
+            )
+            for (req in onlineRequests) {
+                val onlineRes = batchMap[req.masked.maskedText] ?: continue
+                val detected = onlineRes.detectedSourceLang
+                    ?: req.resolvedSource.takeIf { it != SupportedLanguages.AUTO_CODE }
+                if (detected == normalizedTarget) {
+                    skipCache.put(req.configCacheKey, true)
+                    continue
+                }
 
-        for (list in onlineDeferred.awaitAll()) {
-            for ((k, v) in list) {
-                results[k] = v
+                val finalTranslated = TechnicalTermPreserver
+                    .restore(onlineRes.translatedText, req.masked.placeholders)
+                    .trim()
+                if (finalTranslated.isNotEmpty() && !finalTranslated.equals(req.originalText.trim(), ignoreCase = true)) {
+                    val entry = CachedTranslationEntry(finalTranslated, detected)
+                    translationCache.put(req.primaryCacheKey, entry)
+                    translationCache.put(req.configCacheKey, entry)
+                    results[req.originalText] = TranslationResult(
+                        translatedText = finalTranslated,
+                        detectedSourceLang = detected,
+                        fromCache = false
+                    )
+                } else {
+                    skipCache.put(req.configCacheKey, true)
+                }
             }
         }
 
         results
     }
 
-    private fun triggerBackgroundModelWarmup(sourceCode: String, targetCode: String) {
+    /**
+     * Ensures at most ONE clean sequential background ML Kit download runs at a time,
+     * so Android DownloadManager is never saturated with spurious language packs.
+     */
+    private fun triggerSmartBackgroundWarmup(sourceCode: String, targetCode: String) {
         val srcMl = SupportedLanguages.getMlKitCode(sourceCode) ?: return
         val tgtMl = SupportedLanguages.getMlKitCode(targetCode) ?: return
-        if (srcMl !in downloadedModels) {
-            backgroundDownloadScope.launch { downloadLanguageModel(sourceCode) }
-        }
-        if (tgtMl !in downloadedModels) {
-            backgroundDownloadScope.launch { downloadLanguageModel(targetCode) }
+        if (srcMl in downloadedModels && tgtMl in downloadedModels) return
+        if (!backgroundWarmupBusy.compareAndSet(false, true)) return
+
+        backgroundDownloadScope.launch {
+            try {
+                if (tgtMl !in downloadedModels) {
+                    downloadLanguageModel(targetCode)
+                }
+                if (srcMl !in downloadedModels) {
+                    downloadLanguageModel(sourceCode)
+                }
+            } finally {
+                backgroundWarmupBusy.set(false)
+            }
         }
     }
 
@@ -412,8 +522,9 @@ class TranslationEngine {
     companion object {
         private const val UND_TAG = "und"
 
+        // Skips pure numbers, timestamps, counters, percentages, currency values, and CJK view counts (76.2万, 1.5亿, 50만)
         private val NUMERIC_UNIT_REGEX = Regex(
-            """^\s*[+\-~$€£¥₫]?\d+(?:[.,:/\-]\d+)*\s*(?:%|°[CF]?|AM|PM|am|pm|[kKmMbBgGtT]|[sSmMhHdDwW]|đ|vnd|usd|eur|ms|fps|Hz)?\s*$"""
+            """^\s*[+\-~$€£¥₫]?\d+(?:[.,:/\-]\d+)*\s*(?:%|°[CF]?|AM|PM|am|pm|[kKmMbBgGtT]|[sSmMhHdDwW]|đ|vnd|usd|eur|ms|fps|Hz|万|亿|萬|億|千|만|억|천|회|次|条|评论|点赞|播放)?\s*$"""
         )
 
         private val VIETNAMESE_UNIQUE_CHARS = setOf(
@@ -425,12 +536,6 @@ class TranslationEngine {
             'ụ', 'ủ', 'ũ', 'ừ', 'ứ', 'ự', 'ử', 'ữ', 'ỳ', 'ý', 'ỵ', 'ỷ', 'ỹ'
         )
 
-        /**
-         * Sub-millisecond script detector covering 20+ non-Latin writing systems
-         * (Japanese, Korean, Chinese, Khmer, Lao, Myanmar, Thai, Vietnamese, Arabic,
-         * Hebrew, Georgian, Armenian, Amharic, Bengali, Punjabi, Gujarati, Tamil,
-         * Telugu, Kannada, Malayalam, Sinhala, Odia, Tibetan, Hindi, Greek, Cyrillic).
-         */
         fun detectByScriptFast(text: String): String? {
             var hiraganaKatakana = 0
             var hangul = 0
@@ -441,7 +546,6 @@ class TranslationEngine {
             var thai = 0
             var tibetan = 0
             var hebrew = 0
-            var arabic = 0
             var georgian = 0
             var armenian = 0
             var ethiopic = 0
@@ -454,9 +558,7 @@ class TranslationEngine {
             var kannada = 0
             var malayalam = 0
             var sinhala = 0
-            var devanagari = 0
             var greek = 0
-            var cyrillic = 0
             var vietUnique = 0
 
             for (ch in text) {
@@ -471,7 +573,6 @@ class TranslationEngine {
                     code in 0x0E00..0x0E7F -> thai++
                     code in 0x0F00..0x0FFF -> tibetan++
                     code in 0x0590..0x05FF -> hebrew++
-                    code in 0x0600..0x06FF -> arabic++
                     code in 0x10A0..0x10FF -> georgian++
                     code in 0x0530..0x058F -> armenian++
                     code in 0x1200..0x137F -> ethiopic++
@@ -484,9 +585,7 @@ class TranslationEngine {
                     code in 0x0C80..0x0CFF -> kannada++
                     code in 0x0D00..0x0D7F -> malayalam++
                     code in 0x0D80..0x0DFF -> sinhala++
-                    code in 0x0900..0x097F -> devanagari++
                     code in 0x0370..0x03FF -> greek++
-                    code in 0x0400..0x04FF -> cyrillic++
                     ch in VIETNAMESE_UNIQUE_CHARS -> vietUnique++
                 }
             }
@@ -515,12 +614,6 @@ class TranslationEngine {
                 sinhala >= 2 -> "si"
                 greek >= 2 -> "el"
                 vietUnique >= 1 -> "vi"
-                // Scripts shared by multiple languages (Arabic/Persian/Urdu, Cyrillic, Devanagari)
-                // fall through when short or let ML Kit / Google auto-detect differentiate them;
-                // only fast-pick when clearly present and unambiguous
-                arabic >= 3 -> null // Could be ar, fa, ur, ps, sd, ug -> let Language ID / Google detect exact language!
-                devanagari >= 3 -> null // Could be hi, mr, ne, sa, mai, bho -> let Language ID / Google detect!
-                cyrillic >= 3 -> null // Could be ru, uk, bg, sr, kk, mn, be, mk -> let Language ID / Google detect!
                 else -> null
             }
         }

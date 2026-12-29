@@ -54,10 +54,10 @@ class TranslationOverlayView(context: Context) : View(context) {
 
     private val density = context.resources.displayMetrics.density
     private val minFontPx = TypedValue.applyDimension(
-        TypedValue.COMPLEX_UNIT_SP, 8.5f, context.resources.displayMetrics
+        TypedValue.COMPLEX_UNIT_SP, 9.0f, context.resources.displayMetrics
     )
     private val maxFontPx = TypedValue.applyDimension(
-        TypedValue.COMPLEX_UNIT_SP, 44f, context.resources.displayMetrics
+        TypedValue.COMPLEX_UNIT_SP, 26f, context.resources.displayMetrics
     )
 
     private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -142,8 +142,8 @@ class TranslationOverlayView(context: Context) : View(context) {
 
         if (boxWidth < (6 * density) || boxHeight < (6 * density)) return null
 
-        val padX = 1.5f * density
-        val padY = 1.0f * density
+        val padX = 1.0f * density
+        val padY = 0.5f * density
         val bgRect = RectF(
             localLeft - padX,
             localTop - padY,
@@ -157,7 +157,7 @@ class TranslationOverlayView(context: Context) : View(context) {
         }
 
         val availWidth = max(12, boxWidth)
-        val availHeight = max(12, (boxHeight * 1.12f).toInt())
+        val availHeight = max(12, (boxHeight * 1.04f).toInt())
 
         val targetSizePx = (item.estimatedTextSizePx * fontScaleMultiplier)
             .coerceIn(minFontPx, maxFontPx)
@@ -172,15 +172,19 @@ class TranslationOverlayView(context: Context) : View(context) {
             preferSingleLine = item.isSingleLineHint
         )
 
-        val verticalCenterOffset = ((boxHeight - fittedLayout.height) / 2f).coerceAtLeast(-2f * density)
+        val verticalOffset = if (item.isSingleLineHint) {
+            ((boxHeight - fittedLayout.height) / 2f).coerceAtLeast(0f)
+        } else {
+            ((boxHeight - fittedLayout.height) / 2f).coerceIn(0f, 3f * density)
+        }
 
         return PreparedDrawItem(
             bgRect = bgRect,
-            cornerRadius = min(4f * density, boxHeight * 0.18f),
+            cornerRadius = min(3f * density, boxHeight * 0.14f),
             bgColor = item.backgroundColor,
             layout = fittedLayout,
             drawX = localLeft,
-            drawY = localTop + verticalCenterOffset
+            drawY = localTop + verticalOffset
         )
     }
 

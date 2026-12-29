@@ -88,11 +88,12 @@ object ScreenColorSampler {
             val top = bounds.top.coerceIn(0, h - 1)
             val bottom = bounds.bottom.coerceIn(0, h - 1)
 
-            // Collect border samples slightly outside / on the perimeter of the text box
-            val outerTop = max(0, top - 2)
-            val outerBottom = min(h - 1, bottom + 2)
-            val outerLeft = max(0, left - 2)
-            val outerRight = min(w - 1, right + 2)
+            // Collect border samples 4px outside the text box perimeter so we sample the app's
+            // TRUE underlying surface color (not our own overlay fill or edge anti-aliased glyph pixels)
+            val outerTop = max(0, top - 4)
+            val outerBottom = min(h - 1, bottom + 4)
+            val outerLeft = max(0, left - 4)
+            val outerRight = min(w - 1, right + 4)
 
             val bucketCounts = HashMap<Int, Int>(32)
             val bucketExact = HashMap<Int, Int>(32)
@@ -141,8 +142,8 @@ object ScreenColorSampler {
                 iy += innerStepY
             }
 
-            // If sampled ink didn't achieve crisp contrast, fall back to WCAG high-contrast ink
-            val finalTextColor = if (maxLumDiff >= 0.28) {
+            // Require strong readability contrast (>= 0.42) so text is always sharp and comfortable
+            val finalTextColor = if (maxLumDiff >= 0.42) {
                 bestTextColor
             } else {
                 defaultContrastTextColor(bgColor)
