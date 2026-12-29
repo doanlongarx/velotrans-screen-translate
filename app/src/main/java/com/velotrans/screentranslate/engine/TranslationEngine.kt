@@ -296,11 +296,14 @@ class TranslationEngine {
             }
         }
 
-        // Step 2: Run Tier 1 On-Device ML Kit offline requests in parallel
+        // Step 2: Run Tier 1 On-Device ML Kit offline requests in parallel (with automatic online fallback if ML Kit fails)
+        val offlineFailedFallback = ArrayList<PreparedTranslationRequest>()
         val offlineDeferred = offlineRequests.map { req ->
             async(Dispatchers.Default) {
-                val srcMl = SupportedLanguages.getMlKitCode(req.resolvedSource) ?: return@async null
-                val tgtMl = SupportedLanguages.getMlKitCode(normalizedTarget) ?: return@async null
+                val srcMl = SupportedLanguages.getMlKitCode(req.resolvedSource)
+                    ?: return@async (req to null)
+                val tgtMl = SupportedLanguages.getMlKitCode(normalizedTarget)
+                    ?: return@async (req to null)
                 val translator = getOrCreateTranslator(srcMl, tgtMl)
                 try {
                     val rawTranslated = translator.translate(req.masked.maskedText).await()
@@ -309,18 +312,29 @@ class TranslationEngine {
                         .trim()
                     if (finalTranslated.isNotEmpty() && !finalTranslated.equals(req.originalText.trim(), ignoreCase = true)) {
                         translationCache.put(req.cacheKey, finalTranslated)
-                        req.originalText to TranslationResult(
+                        req to TranslationResult(
                             translatedText = finalTranslated,
                             detectedSourceLang = req.resolvedSource,
                             fromCache = false
                         )
                     } else {
-                        null
+                        req to null
                     }
                 } catch (_: Exception) {
-                    null
+                    req to null
                 }
             }
+        }
+
+        for ((req, res) in offlineDeferred.awaitAll()) {
+            if (res != null) {
+                results[req.originalText] = res
+            } else {
+                offlineFailedFallback.add(req)
+            }
+        }
+        if (offlineFailedFallback.isNotEmpty()) {
+            onlineRequests.addAll(offlineFailedFallback)
         }
 
         // Step 3: Run Tier 2 Batched Online Google Translate grouped by resolved source language
@@ -358,9 +372,6 @@ class TranslationEngine {
             }
         }
 
-        for (pair in offlineDeferred.awaitAll()) {
-            if (pair != null) results[pair.first] = pair.second
-        }
         for (list in onlineDeferred.awaitAll()) {
             for ((k, v) in list) {
                 results[k] = v

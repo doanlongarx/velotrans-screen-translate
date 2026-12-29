@@ -86,7 +86,18 @@ object TranslationNotificationManager {
             !runtime.modelDownloadMessage.isNullOrBlank() -> runtime.modelDownloadMessage
             !isEnabled -> "Chạm BẬT để kích hoạt dịch thời gian thực"
             runtime.status == EngineStatus.PAUSED_APP_SETTINGS -> "Tự động bỏ qua mục Cài đặt của ${runtime.activeAppName ?: "ứng dụng"}"
-            runtime.status == EngineStatus.ACTIVE_TRANSLATING -> "Ứng dụng: ${runtime.activeAppName ?: runtime.activePackage ?: "Đang mở"}"
+            runtime.status == EngineStatus.ACTIVE_TRANSLATING -> {
+                val appLabel = runtime.activeAppName ?: runtime.activePackage ?: "Đang mở"
+                if (runtime.translatedNodeCount > 0) {
+                    "$appLabel · Đã dịch ${runtime.translatedNodeCount} mục"
+                } else {
+                    "$appLabel · Đang theo dõi văn bản ngoại ngữ"
+                }
+            }
+            runtime.status == EngineStatus.IDLE_UNSELECTED_APP &&
+                !runtime.activePackage.isNullOrBlank() &&
+                runtime.activePackage != context.packageName ->
+                "${runtime.activeAppName ?: runtime.activePackage} chưa bật tự dịch"
             else -> "Tự động dịch khi mở ${settings.appConfigs.values.count { it.enabled }} ứng dụng đã chọn"
         }
 
@@ -111,6 +122,11 @@ object TranslationNotificationManager {
             context,
             NotificationActionReceiver.ACTION_APPLY_REVERSE_DRAFT,
             103
+        )
+        val enableCurrentAppPi = createBroadcastPendingIntent(
+            context,
+            NotificationActionReceiver.ACTION_ENABLE_CURRENT_APP,
+            107
         )
         val openSettingsPi = createSettingsPendingIntent(context, 104)
         val pickSourcePi = createQuickPickerPendingIntent(
@@ -198,12 +214,24 @@ object TranslationNotificationManager {
                 if (isBidirectional) Color.parseColor("#ED7326") else Color.parseColor("#8A8A8A")
             )
 
-            // Optional quick-apply reverse draft button when user is typing in a messaging app
+            // Optional Row 4: Quick Apply Reverse Draft when chatting OR 1-tap Enable Current App when unselected
             val reverseDraft = runtime.pendingReverseTranslated
+            val canQuickEnableCurrentApp = runtime.status == EngineStatus.IDLE_UNSELECTED_APP &&
+                !runtime.activePackage.isNullOrBlank() &&
+                runtime.activePackage != context.packageName &&
+                !isSecurityBlocked
+
             if (isBidirectional && !reverseDraft.isNullOrBlank() && !isSecurityBlocked) {
                 setViewVisibility(R.id.btn_apply_reverse_draft, View.VISIBLE)
                 setTextViewText(R.id.btn_apply_reverse_draft, "Áp dụng bản dịch: $reverseDraft")
                 setOnClickPendingIntent(R.id.btn_apply_reverse_draft, applyReversePi)
+            } else if (canQuickEnableCurrentApp) {
+                setViewVisibility(R.id.btn_apply_reverse_draft, View.VISIBLE)
+                setTextViewText(
+                    R.id.btn_apply_reverse_draft,
+                    "+ Bật tự dịch cho ${runtime.activeAppName ?: "ứng dụng này"}"
+                )
+                setOnClickPendingIntent(R.id.btn_apply_reverse_draft, enableCurrentAppPi)
             } else {
                 setViewVisibility(R.id.btn_apply_reverse_draft, View.GONE)
             }

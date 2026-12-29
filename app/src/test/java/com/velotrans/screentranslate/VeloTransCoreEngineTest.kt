@@ -180,6 +180,14 @@ class VeloTransCoreEngineTest {
         assertFalse(disabled.skipTranslationCompletely)
         assertTrue(disabled.placeholders.isEmpty())
         assertEquals("Deploy Docker API", disabled.maskedText)
+
+        // Regular uppercase UI buttons must NOT be mistaken for technical acronyms
+        for (uiWord in listOf("HOME", "PLAY", "SEND", "SEARCH", "WATCH", "LIVE", "MENU", "SAVE")) {
+            assertFalse(
+                "Expected UI word '$uiWord' to still be translated",
+                TechnicalTermPreserver.mask(uiWord, enabled = true).skipTranslationCompletely
+            )
+        }
     }
 
     @Test

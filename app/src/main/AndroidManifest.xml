@@ -92,6 +92,7 @@
                 <action android:name="com.velotrans.screentranslate.ACTION_TOGGLE_TRANSLATION" />
                 <action android:name="com.velotrans.screentranslate.ACTION_TOGGLE_BIDIRECTIONAL" />
                 <action android:name="com.velotrans.screentranslate.ACTION_APPLY_REVERSE_DRAFT" />
+                <action android:name="com.velotrans.screentranslate.ACTION_ENABLE_CURRENT_APP" />
                 <action android:name="com.velotrans.screentranslate.ACTION_SWAP_LANGUAGES" />
             </intent-filter>
         </receiver>

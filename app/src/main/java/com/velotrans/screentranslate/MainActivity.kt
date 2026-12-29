@@ -4,6 +4,7 @@ import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.media.projection.MediaProjectionManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
@@ -41,6 +42,7 @@ class MainActivity : ComponentActivity() {
     private var selectedTabState by mutableIntStateOf(TAB_HOME)
     private var isAccessibilityGranted by mutableStateOf(false)
     private var isNotificationGranted by mutableStateOf(true)
+    private var isOverlayGranted by mutableStateOf(true)
     private var showUpdateSheet by mutableStateOf(false)
 
     private val notificationPermissionLauncher = registerForActivityResult(
@@ -110,8 +112,10 @@ class MainActivity : ComponentActivity() {
                                 runtime = runtime,
                                 isAccessibilityGranted = isAccessibilityGranted,
                                 isNotificationGranted = isNotificationGranted,
+                                isOverlayGranted = isOverlayGranted,
                                 updateState = updateState,
                                 onOpenUpdateSheet = { showUpdateSheet = true },
+                                onOpenOverlaySettings = { openOverlayPermissionSettings() },
                                 onToggleMaster = { enabled ->
                                     if (enabled && !isAccessibilityGranted) {
                                         openAccessibilitySettings()
@@ -229,6 +233,17 @@ class MainActivity : ComponentActivity() {
             ) == PackageManager.PERMISSION_GRANTED
         } else {
             true
+        }
+        isOverlayGranted = Settings.canDrawOverlays(this)
+    }
+
+    private fun openOverlayPermissionSettings() {
+        runCatching {
+            val intent = Intent(
+                Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                Uri.parse("package:$packageName")
+            )
+            startActivity(intent)
         }
     }
 

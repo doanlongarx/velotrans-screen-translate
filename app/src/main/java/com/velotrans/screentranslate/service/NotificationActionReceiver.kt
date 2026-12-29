@@ -48,6 +48,27 @@ class NotificationActionReceiver : BroadcastReceiver() {
             ACTION_APPLY_REVERSE_DRAFT -> {
                 ScreenTranslateAccessibilityService.instance?.applyPendingReverseDraftToInput()
             }
+
+            ACTION_ENABLE_CURRENT_APP -> {
+                val activePkg = runtime.activePackage
+                if (!activePkg.isNullOrBlank() &&
+                    activePkg != context.packageName &&
+                    runtime.status != EngineStatus.BLOCKED_SECURITY_APP
+                ) {
+                    val sec = com.velotrans.screentranslate.engine.SecurityGuard.checkPackage(
+                        activePkg,
+                        runtime.activeAppName,
+                        repo.current.userBlockedPackages
+                    )
+                    if (!sec.isBlocked) {
+                        repo.setAppEnabled(activePkg, true)
+                        if (!repo.current.masterEnabled) {
+                            repo.setMasterEnabled(true)
+                        }
+                        ScreenTranslateAccessibilityService.instance?.triggerImmediateRefresh()
+                    }
+                }
+            }
         }
 
         TranslationNotificationManager.updateNotification(
@@ -61,6 +82,7 @@ class NotificationActionReceiver : BroadcastReceiver() {
         const val ACTION_TOGGLE_TRANSLATION = "com.velotrans.screentranslate.ACTION_TOGGLE_TRANSLATION"
         const val ACTION_TOGGLE_BIDIRECTIONAL = "com.velotrans.screentranslate.ACTION_TOGGLE_BIDIRECTIONAL"
         const val ACTION_APPLY_REVERSE_DRAFT = "com.velotrans.screentranslate.ACTION_APPLY_REVERSE_DRAFT"
+        const val ACTION_ENABLE_CURRENT_APP = "com.velotrans.screentranslate.ACTION_ENABLE_CURRENT_APP"
         const val ACTION_SWAP_LANGUAGES = "com.velotrans.screentranslate.ACTION_SWAP_LANGUAGES"
     }
 }

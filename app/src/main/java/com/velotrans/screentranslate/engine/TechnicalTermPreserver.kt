@@ -77,7 +77,9 @@ object TechnicalTermPreserver {
     )
 
     // Matches URLs, emails, handles, hashtags, version numbers, camelCase/PascalCase/snake_case,
-    // ALL-CAPS technical acronyms (2-6 chars), or technical units like 120Hz, 64GB, 500ms, 10Gbps
+    // alphanumeric tech codes (K8S, H264, CO2, O2, MP4, Web3), or technical units like 120Hz, 64GB, 500ms
+    // Note: Pure uppercase normal English words (HOME, PLAY, SEND, SEARCH) are NOT matched blindly;
+    // real technical acronyms (API, SDK, CPU, GPU, HTTP, ROI, MRI...) are matched via BUILTIN_SINGLE_TERMS.
     private val TECHNICAL_PATTERN = Regex(
         """https?://\S+|""" +
             """\b[\w.+-]+@[\w-]+\.[\w.-]+\b|""" +
@@ -87,7 +89,7 @@ object TechnicalTermPreserver {
             """\b[A-Z][a-z]+[A-Z][A-Za-z0-9]*\b|""" + // PascalCase (e.g., RecyclerView, JetPack)
             """\b[A-Za-z0-9]+_[A-Za-z0-9_]+\b|""" + // snake_case / CONSTANT_CASE
             """\b\d+(?:\.\d+)?(?:ms|us|ns|Hz|kHz|MHz|GHz|KB|MB|GB|TB|Kbps|Mbps|Gbps|mAh|kWh|dBm|mmHg|px|dp|sp|fps)\b|""" +
-            """\b[A-Z]{2,6}\d?\b""" // Technical acronyms (API, HTTP, GPU, O2, K8S, etc.)
+            """\b[A-Z]{1,4}\d+[A-Z0-9]*\b""" // Alphanumeric technical codes (K8S, H264, CO2, O2, MP4, IP4)
     )
 
     private val COMMON_NON_TECH_ACRONYMS: Set<String> = setOf(

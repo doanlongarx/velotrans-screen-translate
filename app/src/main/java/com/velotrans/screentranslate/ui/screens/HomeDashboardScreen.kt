@@ -68,8 +68,10 @@ fun HomeDashboardScreen(
     runtime: RuntimeTranslationState,
     isAccessibilityGranted: Boolean,
     isNotificationGranted: Boolean,
+    isOverlayGranted: Boolean,
     updateState: UpdateUiState,
     onOpenUpdateSheet: () -> Unit,
+    onOpenOverlaySettings: () -> Unit,
     onToggleMaster: (Boolean) -> Unit,
     onToggleBidirectional: (Boolean) -> Unit,
     onTogglePreserveTech: (Boolean) -> Unit,
@@ -261,8 +263,57 @@ fun HomeDashboardScreen(
             }
         }
 
-        // Compact Permission Strip if Accessibility or Notification permission is pending
-        if (!isAccessibilityGranted || !isNotificationGranted) {
+        // Prompt when Accessibility is enabled but user hasn't picked any app to auto-translate yet
+        if (isAccessibilityGranted && enabledAppsCount == 0) {
+            Spacer(modifier = Modifier.height(12.dp))
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(20.dp))
+                    .background(VeloColors.AccentOrangeSoft)
+                    .clickable { onOpenAppsTab() }
+                    .padding(horizontal = 14.dp, vertical = 11.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Translate,
+                    contentDescription = null,
+                    tint = VeloColors.AccentOrange,
+                    modifier = Modifier.size(20.dp)
+                )
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Bạn chưa chọn App nào để tự dịch",
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = VeloColors.TextPrimary
+                    )
+                    Text(
+                        text = "VeloTrans chỉ tự dịch trên các App bạn bật cho phép",
+                        fontSize = 11.sp,
+                        color = VeloColors.TextSecondary
+                    )
+                }
+                Box(
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .background(VeloColors.AccentOrange)
+                        .padding(horizontal = 12.dp, vertical = 6.dp)
+                ) {
+                    Text(
+                        text = "Chọn App",
+                        color = Color.White,
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+            }
+        }
+
+        // Compact Permission Strip if Accessibility, Overlay fallback, or Notification permission is pending
+        val needsOverlayFallback = isAccessibilityGranted && !runtime.isOverlayAttached && !isOverlayGranted
+        if (!isAccessibilityGranted || !isNotificationGranted || needsOverlayFallback) {
             Spacer(modifier = Modifier.height(14.dp))
             Row(
                 modifier = Modifier
@@ -281,10 +332,10 @@ fun HomeDashboardScreen(
                 )
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = if (!isAccessibilityGranted) {
-                            "Cần bật Trợ năng để dịch trực tiếp"
-                        } else {
-                            "Cho phép thông báo để điều khiển nhanh"
+                        text = when {
+                            !isAccessibilityGranted -> "Cần bật Trợ năng để dịch trực tiếp"
+                            needsOverlayFallback -> "Cần quyền Hiển thị trên ứng dụng khác"
+                            else -> "Cho phép thông báo để điều khiển nhanh"
                         },
                         fontSize = 12.5.sp,
                         fontWeight = FontWeight.SemiBold,
@@ -301,8 +352,11 @@ fun HomeDashboardScreen(
                         .clip(CircleShape)
                         .background(VeloColors.Charcoal)
                         .clickable {
-                            if (!isAccessibilityGranted) onOpenAccessibilitySettings()
-                            else onRequestNotificationPermission()
+                            when {
+                                !isAccessibilityGranted -> onOpenAccessibilitySettings()
+                                needsOverlayFallback -> onOpenOverlaySettings()
+                                else -> onRequestNotificationPermission()
+                            }
                         }
                         .padding(horizontal = 12.dp, vertical = 7.dp)
                 ) {
