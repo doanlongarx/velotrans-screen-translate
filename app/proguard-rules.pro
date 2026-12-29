@@ -1,0 +1,2 @@
+-keep class com.velotrans.screentranslate.** { *; }
+-dontwarn com.google.mlkit.**

@@ -1,0 +1,7 @@
+<resources>
+    <string name="app_name">VeloTrans</string>
+    <string name="accessibility_service_label">VeloTrans — Dịch màn hình siêu nhanh</string>
+    <string name="accessibility_service_description">Đọc văn bản trên màn hình các ứng dụng bạn chọn để dịch trực tiếp theo thời gian thực không độ trễ và tự động tắt trên ứng dụng ngân hàng/bảo mật cao.</string>
+    <string name="notif_channel_name">Điều khiển Dịch màn hình</string>
+    <string name="notif_channel_desc">Bảng điều khiển nhanh trên thanh thông báo để bật/tắt dịch, chọn ngôn ngữ và dịch ngược song song.</string>
+</resources>
